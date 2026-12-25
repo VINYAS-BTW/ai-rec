@@ -1,44 +1,17 @@
 import "./loadEnv.js";
 import express from "express";
 import cors from "cors";
-import bodyParser from "body-parser";
 import { rateLimit } from "express-rate-limit";
-import { db, ready } from "./db/index.js";
-import webhookRoutes from "./routes/webhooks.js";
-import appRoutes from "./routes/apps.js";
-import recommendRoutes from "./routes/recommend.js";
-import { eq } from "drizzle-orm";
+import { initDb } from "./db/index.js";
 import { connectProducer, disconnectProducer } from "./kafka/producer.js";
+import { requireApiKey } from "./middlewares/apiKey.js";
+import appRoutes from "./routes/apps.js";
 import eventRoutes from "./routes/events/index.js";
+import recommendRoutes from "./routes/recommend.js";
+import webhookRoutes from "./routes/webhooks.js";
 
 const app = express();
 const PORT = process.env.PORT || 3001;
-
-async function apiKeyMiddleware(req, res, next) {
-  const apiKey = req.headers["x-api-key"];
-  if (!apiKey) {
-    return res.status(401).json({ error: "Missing API key" });
-  }
-
-  try {
-    const rows = await db
-      .select()
-      .from((await import("./db/schema.js")).apps)
-      .where(eq((await import("./db/schema.js")).apps.api_key, apiKey))
-      .limit(1);
-    const appRow = rows[0] ?? null;
-    if (!appRow) {
-      return res.status(403).json({ error: "Invalid API key" });
-    }
-
-    req.appContext = { name: appRow.app_name, webhook_url: appRow.webhook_url };
-    req.rawApiKey = apiKey;
-    next();
-  } catch (error) {
-    console.error("API key middleware error:", error);
-    res.status(500).json({ error: "Failed to validate API key" });
-  }
-}
 
 // Prevent process from exiting on unhandled errors (log instead)
 process.on("unhandledRejection", (reason, promise) => {
@@ -68,31 +41,32 @@ app.use(
     },
     credentials: true,
     methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-Internal-Key"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Api-Key", "X-Session-Id", "X-Correlation-Id"],
   }),
 );
-app.use(bodyParser.json());
+app.use(express.json());
 
-const apiRateLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 120,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Too many requests, please try again later." },
-});
+const RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 
-const sensitiveRateLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 40,
-  standardHeaders: true,
-  legacyHeaders: false,
-  message: { error: "Rate limit exceeded for this endpoint." },
-});
+function limiter(max) {
+  return rateLimit({
+    windowMs: RATE_LIMIT_WINDOW_MS,
+    max,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: "Too many requests, please try again later." },
+  });
+}
 
-app.use("/api/webhooks", apiRateLimiter, webhookRoutes);
-app.use("/api/apps", sensitiveRateLimiter, appRoutes);
-app.use("/api/recommend", sensitiveRateLimiter, recommendRoutes);
-app.use("/api/events", sensitiveRateLimiter, apiKeyMiddleware, eventRoutes);
+// Dashboard calls come from one browser; recommend/feedback calls come from a customer's
+// server, so all of its end users share one IP and need a much higher limit.
+const dashboardLimit = parseInt(process.env.RATE_LIMIT_DASHBOARD || "120", 10);
+const trafficLimit = parseInt(process.env.RATE_LIMIT_TRAFFIC || "1000", 10);
+
+app.use("/api/webhooks", limiter(dashboardLimit), webhookRoutes);
+app.use("/api/apps", limiter(dashboardLimit), appRoutes);
+app.use("/api/recommend", limiter(trafficLimit), requireApiKey, recommendRoutes);
+app.use("/api/events", limiter(trafficLimit), requireApiKey, eventRoutes);
 
 app.get("/", (req, res) => res.send("Webhook service running 🚀"));
 app.get("/health", (req, res) => res.json({ ok: true, service: "webhooks" }));
@@ -101,8 +75,8 @@ app.get("/health", (req, res) => res.json({ ok: true, service: "webhooks" }));
 let server;
 
 async function startServer() {
+  await initDb();
   await connectProducer();
-  await ready;
 
   server = app.listen(PORT, () => {
     console.log(`Webhook service running at http://localhost:${PORT}`);

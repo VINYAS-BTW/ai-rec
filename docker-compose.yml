@@ -1,3 +1,6 @@
+# Local stack: docker compose up --build
+# Every ${VAR:-default} can be overridden from the shell or a .env file next to this one.
+# scripts/deploy/deploy.sh sets IMAGE_PREFIX and IMAGE_TAG to run published images.
 services:
   db:
     image: postgres:16-alpine
@@ -46,6 +49,7 @@ services:
     restart: unless-stopped
 
   auth:
+    image: ${IMAGE_PREFIX:-}ai-rec-auth:${IMAGE_TAG:-latest}
     build:
       context: ./backend/auth
     ports:
@@ -53,13 +57,19 @@ services:
     environment:
       PORT: 8080
       DATABASE_URL: postgresql://postgres:postgres@db:5432/airec
-      JWT_SECRET: dev-jwt-secret
-      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
+      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
+      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
+      AUTH_BASE_URL: ${AUTH_BASE_URL:-http://localhost:8080}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
     depends_on:
-      - db
+      db:
+        condition: service_healthy
     restart: unless-stopped
 
   back2:
+    image: ${IMAGE_PREFIX:-}ai-rec-back2:${IMAGE_TAG:-latest}
     build:
       context: ./backend
       dockerfile: back2/Dockerfile
@@ -68,24 +78,27 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:postgres@db:5432/airec
       MLFLOW_TRACKING_URI: postgresql://postgres:postgres@db:5432/airec
-      JWT_SECRET: dev-jwt-secret
-      BACK2_INTERNAL_KEY: dev-internal-key
+      JWT_SECRET: ${JWT_SECRET:-dev-jwt-secret}
+      BACK2_INTERNAL_KEY: ${BACK2_INTERNAL_KEY:-dev-internal-key}
       WEBHOOK_SERVICE_URL: http://webhooks:3001
       KAFKA_BROKERS: kafka:29092
       EVENT_LOGGING_ENABLED: "true"
       USER_UPLOADS_DIR: /app/user_uploads
       USER_UPLOADS_FALLBACK_DIRS: /app/user_uploads
-      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
     volumes:
       - back2-user-uploads:/app/user_uploads
       - back2-project-models:/app/project_models
       - back2-mlflow-artifacts:/app/mlflow_artifacts
     depends_on:
-      - db
-      - kafka
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_started
     restart: unless-stopped
 
   webhooks:
+    image: ${IMAGE_PREFIX:-}ai-rec-webhooks:${IMAGE_TAG:-latest}
     build:
       context: ./backend/webhooks_services
     ports:
@@ -94,63 +107,63 @@ services:
       PORT: 3001
       DATABASE_URL: postgresql://postgres:postgres@db:5432/airec
       REDIS_URL: redis://redis:6379
-      BACK2_INTERNAL_KEY: dev-internal-key
+      BACK2_INTERNAL_KEY: ${BACK2_INTERNAL_KEY:-dev-internal-key}
       FASTAPI_URL: http://back2:8000
       BACK2_RETRAIN_URL: http://back2:8000
       KAFKA_BROKERS: kafka:29092
       EVENT_LOGGING_ENABLED: "true"
-      CORS_ORIGINS: http://localhost:5173,http://127.0.0.1:5173
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
     depends_on:
-      - db
-      - kafka
-      - back2
-      - redis
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      back2:
+        condition: service_started
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
   webhooks-consumer:
+    image: ${IMAGE_PREFIX:-}ai-rec-webhooks-consumer:${IMAGE_TAG:-latest}
     build:
       context: ./backend/webhooks_services
     command: npm run start:realtime-processor
     environment:
       DATABASE_URL: postgresql://postgres:postgres@db:5432/airec
       REDIS_URL: redis://redis:6379
-      BACK2_INTERNAL_KEY: dev-internal-key
+      BACK2_INTERNAL_KEY: ${BACK2_INTERNAL_KEY:-dev-internal-key}
       BACK2_RETRAIN_URL: http://back2:8000
       KAFKA_BROKERS: kafka:29092
       EVENT_LOGGING_ENABLED: "true"
     depends_on:
-      - db
-      - kafka
-      - back2
-      - redis
-    restart: unless-stopped
-
-  agent-service:
-    build:
-      context: ./backend/agent_service
-    ports:
-      - "8002:8002"
-    environment:
-      BACK2_URL: http://back2:8000
-      BACK2_INTERNAL_KEY: dev-internal-key
-    depends_on:
-      - back2
+      db:
+        condition: service_healthy
+      kafka:
+        condition: service_started
+      back2:
+        condition: service_started
+      redis:
+        condition: service_healthy
     restart: unless-stopped
 
   frontend:
+    image: ${IMAGE_PREFIX:-}ai-rec-frontend:${IMAGE_TAG:-latest}
     build:
       context: ./frontend/s
       args:
-        VITE_AUTH_API_URL: http://localhost:8080
-        VITE_ML_API_URL: http://localhost:8000
-        VITE_API_BACKEND: http://localhost:8000
-        VITE_WEBHOOK_API_URL: http://localhost:3001
+        VITE_AUTH_API_URL: ${VITE_AUTH_API_URL:-http://localhost:8080}
+        VITE_ML_API_URL: ${VITE_ML_API_URL:-http://localhost:8000}
+        VITE_WEBHOOK_API_URL: ${VITE_WEBHOOK_API_URL:-http://localhost:3001}
     ports:
       - "5173:80"
     depends_on:
-      - auth
-      - back2
-      - webhooks
+      auth:
+        condition: service_started
+      back2:
+        condition: service_started
+      webhooks:
+        condition: service_started
     restart: unless-stopped
 
 volumes:

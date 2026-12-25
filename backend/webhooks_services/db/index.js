@@ -7,11 +7,12 @@ let connectionString = (process.env.DATABASE_URL || "postgresql://localhost:5432
 if (connectionString.includes("sslmode=require") && !connectionString.includes("sslmode=verify-full")) {
   connectionString = connectionString.replace(/sslmode=require/g, "sslmode=verify-full");
 }
-const pool = new Pool({ connectionString });
+export const pool = new Pool({ connectionString });
 
 export const db = drizzle(pool, { schema });
 
-const ready = (async () => {
+/** Creates the webhooks schema and any missing tables. Safe to run on every start. */
+export async function initDb() {
   const client = await pool.connect();
   try {
     await client.query("CREATE SCHEMA IF NOT EXISTS webhooks;");
@@ -125,11 +126,65 @@ const ready = (async () => {
       CREATE INDEX IF NOT EXISTS idx_feature_summaries_last_event
       ON webhooks.feature_summaries (subject_type, subject_id, last_event_at DESC);
     `);
-    console.log("✅ PostgreSQL ready: schema webhooks (tables apps, usage, event_logs, feature_summaries, event_windows, retrain_state)");
+    // Older databases may carry a check that predates the training_completed event type;
+    // event types are validated in kafka/schema.js.
+    await client.query("ALTER TABLE webhooks.event_logs DROP CONSTRAINT IF EXISTS chk_event_type;");
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS webhooks.retrain_audit (
+        id BIGSERIAL PRIMARY KEY,
+        project_id INTEGER NOT NULL,
+        evaluated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        window_started_at TIMESTAMPTZ NOT NULL,
+        feedback_count_in_state INTEGER NOT NULL DEFAULT 0,
+        gate_feedback_events INTEGER NOT NULL DEFAULT 0,
+        gate_unique_users INTEGER NOT NULL DEFAULT 0,
+        gate_rating_events INTEGER NOT NULL DEFAULT 0,
+        gate_negative_events INTEGER NOT NULL DEFAULT 0,
+        gate_avg_rating NUMERIC(12,2),
+        quality_gate_pass BOOLEAN NOT NULL DEFAULT FALSE,
+        threshold_pass BOOLEAN NOT NULL DEFAULT FALSE,
+        triggered BOOLEAN NOT NULL DEFAULT FALSE
+      );
+    `);
+    await client.query(`
+      CREATE INDEX IF NOT EXISTS idx_retrain_audit_project_time
+      ON webhooks.retrain_audit (project_id, evaluated_at DESC);
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS webhooks.events_lake_hourly (
+        bucket_hour TIMESTAMPTZ NOT NULL,
+        project_id INTEGER NOT NULL,
+        event_type VARCHAR(64) NOT NULL,
+        total_events INTEGER NOT NULL DEFAULT 0,
+        unique_users INTEGER NOT NULL DEFAULT 0,
+        avg_rating NUMERIC(12,2),
+        total_dwell_ms BIGINT NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (bucket_hour, project_id, event_type)
+      );
+    `);
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS webhooks.analytics_project_daily (
+        day_date DATE NOT NULL,
+        project_id INTEGER NOT NULL,
+        feedback_events INTEGER NOT NULL DEFAULT 0,
+        recommendation_events INTEGER NOT NULL DEFAULT 0,
+        unique_users INTEGER NOT NULL DEFAULT 0,
+        rating_events INTEGER NOT NULL DEFAULT 0,
+        avg_rating NUMERIC(12,2),
+        negative_feedback_events INTEGER NOT NULL DEFAULT 0,
+        total_dwell_ms BIGINT NOT NULL DEFAULT 0,
+        retrain_triggers INTEGER NOT NULL DEFAULT 0,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+        PRIMARY KEY (day_date, project_id)
+      );
+    `);
+    await client.query(`
+      CREATE INDEX IF NOT EXISTS idx_analytics_project_daily_project_day
+      ON webhooks.analytics_project_daily (project_id, day_date DESC);
+    `);
+    console.log("PostgreSQL ready (schema: webhooks)");
   } finally {
     client.release();
   }
-  return pool;
-})();
-
-export { ready };
+}

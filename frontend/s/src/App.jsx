@@ -1,41 +1,35 @@
-import React from "react";
-import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
-import { AuthProvider } from "./context/AuthContext";
-import ProtectedRoute from "./components/ProtectedRoute";
-import RefreshHandler from "./components/RefreshHandler";
-import Login from "./pages/Login";
-import Signup from "./pages/Signup";
-import Home from "./pages/Home";
-import OAuthSuccess from "./pages/OauthSuccess";
-import AppShell from "./AppShell";
+import { lazy, Suspense } from "react";
+import { Navigate, Route, Routes } from "react-router-dom";
 import { ToastContainer } from "react-toastify";
 import "react-toastify/dist/ReactToastify.css";
+import { useAuth } from "./context/AuthContext";
+import Login from "./pages/Login";
+import OAuthSuccess from "./pages/OauthSuccess";
+import Signup from "./pages/Signup";
 
-function App() {
+const Home = lazy(() => import("./pages/Home"));
+const AppShell = lazy(() => import("./AppShell"));
+
+export default function App() {
+  const { isAuthenticated } = useAuth();
+  const guestOnly = (page) => (isAuthenticated ? <Navigate to="/app" replace /> : page);
+
   return (
-    <AuthProvider>
-      <BrowserRouter>
-        <RefreshHandler />
+    <>
+      <Suspense fallback={null}>
         <Routes>
-          <Route path="/" element={<Home />} />
-          <Route path="/login" element={<Login />} />
-          <Route path="/signup" element={<Signup />} />
+          <Route path="/" element={guestOnly(<Home />)} />
+          <Route path="/login" element={guestOnly(<Login />)} />
+          <Route path="/signup" element={guestOnly(<Signup />)} />
           <Route path="/oauth-success" element={<OAuthSuccess />} />
-
           <Route
             path="/app"
-            element={
-              <ProtectedRoute>
-                <AppShell />
-              </ProtectedRoute>
-            }
+            element={isAuthenticated ? <AppShell /> : <Navigate to="/login" replace />}
           />
           <Route path="*" element={<Navigate to="/app" replace />} />
         </Routes>
-        <ToastContainer position="top-right" autoClose={3000} theme="light" />
-      </BrowserRouter>
-    </AuthProvider>
+      </Suspense>
+      <ToastContainer position="top-right" autoClose={3000} theme="light" />
+    </>
   );
 }
-
-export default App;

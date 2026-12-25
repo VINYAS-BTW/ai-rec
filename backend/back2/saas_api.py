@@ -1,44 +1,53 @@
-import pandas as pd
-import aiofiles
-import os
-from dotenv import load_dotenv
-load_dotenv()
-
-import io
-import uuid
-import json
 import asyncio
+import io
+import json
+import os
 import pickle
+import random
 import re
 import shutil
-import numpy as np
 import tempfile
-import random
 import time
+import traceback
+import uuid
+from contextlib import asynccontextmanager
+from datetime import datetime, timezone
 from threading import RLock
-from scipy.sparse import issparse, save_npz
+from typing import Any, Dict, List, Optional
+
+from dotenv import load_dotenv
+
+load_dotenv()  # before the local imports below: they read env vars at import time
+
+import aiofiles
+import httpx
 import jwt
-from fastapi import FastAPI, File, UploadFile, Form, Depends, HTTPException, BackgroundTasks, Header, Request
+import mlflow
+import numpy as np
+import pandas as pd
+from fastapi import BackgroundTasks, Depends, FastAPI, File, Form, Header, HTTPException, Request, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
-from sqlalchemy import or_, desc
-from sqlalchemy.orm import Session
-from sqlalchemy.exc import OperationalError
-from contextlib import asynccontextmanager
-from typing import List, Optional, Dict, Any
-from kafka.producer import emit_event, emit_event_bg, shutdown_producer, get_kafka_status, get_recent_events
-import experiment_service as exp_svc
-
 from pydantic import BaseModel
+from scipy.sparse import issparse, save_npz
+from sqlalchemy import desc, or_
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.orm import Session
 
+import database
+import experiment_service as exp_svc
 import models
 import schemas
-import database
-import httpx
-from superagent import InMemorySessionStore, SuperAgent, infer_top_k_from_text
+from Collaborative import CollaborativeFilteringRecommender
+from Content import ContentBasedRecommender
+from dynamic_recommender import MLflowRecommenderWrapper
 from feature_store import FeatureStore
-from vector_store import ProjectVectorStore, get_vector_store, evict_vector_store, to_dense_for_index, FAISS_AVAILABLE
-# --- MLflow path-only URI fix: patch registry before mlflow is used so all callers get the wrapper ---
+from kafka.producer import emit_event, emit_event_bg, get_kafka_status, get_recent_events, shutdown_producer
+from ParameterDriven import ParameterDrivenRecommender
+from superagent import InMemorySessionStore, SuperAgent, infer_top_k_from_text
+from vector_store import FAISS_AVAILABLE, ProjectVectorStore, evict_vector_store, get_vector_store, to_dense_for_index
+
 _BACK2_DIR = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -72,11 +81,9 @@ class InProcessTTLCache:
                 for cache_key, _ in stale_first:
                     self._data.pop(cache_key, None)
 
-    def invalidate_prefix(self, prefix: str) -> None:
+    def clear(self) -> None:
         with self._lock:
-            to_delete = [k for k in self._data.keys() if str(k).startswith(prefix)]
-            for k in to_delete:
-                self._data.pop(k, None)
+            self._data.clear()
 
 
 class PersistentSuperAgentSessionStore:
@@ -142,27 +149,6 @@ def _path_to_file_uri(path: str) -> str:
         path = path.replace("\\", "/")
         return "file:///" + path if path[0] != "/" else "file://" + path
     return "file://" + path
-
-
-def _ensure_file_uri(uri: str) -> str:
-    if "://" in uri or uri.startswith("runs:") or uri.startswith("models:"):
-        return uri
-    path = os.path.normpath(uri)
-    if os.name == "nt":
-        path = path.replace("\\", "/")
-        return "file:///" + path if path and path[0] != "/" else "file://" + path
-    return "file://" + path
-
-
-import mlflow
-# --- Import your classes ---
-from Content import ContentBasedRecommender
-from Collaborative import CollaborativeFilteringRecommender
-from ParameterDriven import ParameterDrivenRecommender
-# --- Import the MLflow wrapper ---
-from dynamic_recommender import MLflowRecommenderWrapper
-from datetime import datetime, timezone
-
 
 
 def _webhook_service_url():
@@ -578,7 +564,7 @@ def get_current_user_id(
 # SuperAgent (MVP) – define AFTER auth dependency
 # =========================
 _superagent_sessions = PersistentSuperAgentSessionStore()
-_superagent = SuperAgent(session_store=_superagent_sessions)
+_superagent = SuperAgent()
 
 
 class SuperAgentChatRequest(BaseModel):
@@ -857,8 +843,33 @@ def _build_analytics_response(
     }
 
 
+def _queue_recommendation_event(
+    background_tasks: BackgroundTasks,
+    *,
+    api_route: str,
+    project_id: Optional[int],
+    user_id: Optional[str],
+    recommendations: List[Any],
+    metadata: Dict[str, Any],
+) -> None:
+    """Log a recommendation_served event once the response has been sent."""
+    background_tasks.add_task(emit_event_bg, {
+        "event_type": "recommendation_served",
+        "source_service": "fastapi-recommender",
+        "api_route": api_route,
+        "project_id": project_id,
+        "user_id": user_id,
+        "recommendation_count": len(recommendations),
+        "recommendations_preview": [
+            {"item_id": r.get("item_id"), "title": r.get("title") or r.get("value"), "score": r.get("score")}
+            for r in recommendations[:5]
+        ],
+        "metadata": metadata,
+    })
+
+
 @app.post("/superagent/v1/chat", response_model=SuperAgentChatResponse)
-async def superagent_chat(
+def superagent_chat(
     req: SuperAgentChatRequest,
     background_tasks: BackgroundTasks,
     current_user_id: int = Depends(get_current_user_id),
@@ -871,7 +882,6 @@ async def superagent_chat(
     base_ctx: Dict[str, Any] = {**(prev.get("context") or {}), **(req.context or {})}
 
     target_domain, merged_context = _superagent.parse(req.message, explicit_domain, base_ctx)
-    intent = _infer_superagent_intent(req.message)
     inferred_k = infer_top_k_from_text(req.message)
     n = int(inferred_k) if inferred_k and 1 <= int(inferred_k) <= 50 else int(req.n or 10)
     clarify = _superagent.need_clarification(target_domain)
@@ -982,52 +992,18 @@ async def superagent_chat(
                         )
     _superagent_sessions.upsert(session_id, {"target_domain": str(target_domain), "context": merged_context})
 
-    pred = await agent_single_recommend(
+    # agent_single_recommend also logs the recommendation_served event for this chat turn.
+    pred = agent_single_recommend(
         req=AgentSingleRecommendRequest(
             correlation_id=f"superagent-{session_id}",
             context=merged_context,
             n=n,
             target_domain=str(target_domain),
-            item_title=None,
-            user_id=None,
         ),
         background_tasks=background_tasks,
         current_user_id=current_user_id,
         db=db,
     )
-
-    results_payload = pred.get("results") if isinstance(pred, dict) else None
-
-    if results_payload:
-        first_block = results_payload[0] if isinstance(results_payload[0], dict) else {}
-        first_recs = first_block.get("recommendations") or []
-        preview = []
-        for r in first_recs[:5]:
-            if isinstance(r, dict):
-                preview.append({"item_id": r.get("id"), "title": r.get("title"), "score": r.get("score")})
-            else:
-                preview.append({"item_id": None, "title": str(r), "score": None})
-
-        recommendation_count = sum(
-            len((block or {}).get("recommendations") or [])
-            for block in results_payload
-            if isinstance(block, dict)
-        )
-
-        background_tasks.add_task(emit_event_bg, {
-            "event_type": "recommendation_served",
-            "source_service": "fastapi-recommender",
-            "api_route": "/superagent/v1/chat",
-            "project_id": first_block.get("project_id"),
-            "user_id": None,
-            "_raw_api_key": None,
-            "recommendation_count": recommendation_count,
-            "recommendations_preview": preview,
-            "metadata": {
-                "session_id": session_id,
-                "target_domain": str(target_domain),
-            },
-        })
 
     return SuperAgentChatResponse(
         session_id=session_id,
@@ -1037,7 +1013,7 @@ async def superagent_chat(
         response_mode="recommendation",
         answer_text=None,
         question=None,
-        results=results_payload,
+        results=pred["results"],
     )
 
 def get_next_project_id(db: Session) -> int:
@@ -1123,7 +1099,7 @@ def _register_model_version(
     row = models.ModelRegistryEntry(
         project_id=db_project.id,
         owner_id=db_project.owner_id,
-        model_type=str(db_project.model_type) if db_project.model_type is not None else None,
+        model_type=db_project.model_type,
         version=next_version,
         role=role,
         model_path=model_path,
@@ -1145,6 +1121,8 @@ def _sync_live_model_path_from_entry(project_id: int, entry: models.ModelRegistr
     if os.path.isdir(live_path):
         shutil.rmtree(live_path)
     shutil.copytree(entry.model_path, live_path)
+    evict_vector_store(project_id)
+    _api_cache.clear()
 
 
 def _run_prediction_for_model(
@@ -1193,7 +1171,7 @@ def _run_prediction_for_model(
         "latency_ms": round(float(latency_ms), 3),
     }
 
-# --- Helper function (Unchanged) ---
+
 async def save_file_and_schema(
     db: Session,
     project_id: int,
@@ -1201,14 +1179,16 @@ async def save_file_and_schema(
     schema_json: str,
     file_type: models.FileType
 ) -> models.UploadedFile:
-    
-    storage_filename = f"{uuid.uuid4()}_{file.filename}"
+
+    # Keep only the base name so a crafted filename cannot escape the uploads folder.
+    safe_name = os.path.basename((file.filename or "upload.csv").replace("\\", "/"))
+    storage_filename = f"{uuid.uuid4()}_{safe_name}"
     storage_path = os.path.join(USER_UPLOADS_DIR, storage_filename)
-    
+
     async with aiofiles.open(storage_path, 'wb') as out_file:
         content = await file.read()
         await out_file.write(content)
-        
+
     db_file = models.UploadedFile(
         project_id=project_id,
         original_filename=file.filename,
@@ -1218,12 +1198,8 @@ async def save_file_and_schema(
     db.add(db_file)
     db.commit()
     db.refresh(db_file)
-    
-    try:
-        schema_map = json.loads(schema_json)
-    except json.JSONDecodeError:
-        raise HTTPException(status_code=400, detail=f"Invalid schema JSON for {file_type} file.")
-    
+
+    schema_map = json.loads(schema_json)
     for app_key, user_col in schema_map.items():
         if isinstance(user_col, list):
             for col in user_col:
@@ -1245,91 +1221,107 @@ async def save_file_and_schema(
     return db_file
 
 
-async def _create_parameter_driven_project_from_upload(
+async def _create_project_from_uploads(
     *,
     background_tasks: BackgroundTasks,
     current_user_id: int,
     db: Session,
     project_name: str,
-    content_file: UploadFile,
-    content_schema: Dict[str, Any],
+    model_type: models.ModelType,
+    content_file: Optional[UploadFile] = None,
+    content_schema_json: Optional[str] = None,
+    interaction_file: Optional[UploadFile] = None,
+    interaction_schema_json: Optional[str] = None,
 ) -> models.RecommenderProject:
-    """Create a single-file parameter-driven project and queue training (same pipeline as /create-project/)."""
-    content_schema_json = json.dumps(content_schema)
-    next_id = get_next_project_id(db)
+    """Store the uploaded CSVs + column mappings as a new project and queue training."""
     db_project = models.RecommenderProject(
-        id=next_id,
+        id=get_next_project_id(db),
         owner_id=current_user_id,
         project_name=project_name,
         status=models.ProjectStatus.PENDING,
-        model_type=models.ModelType.PARAMETER_DRIVEN,
+        model_type=model_type,
     )
     db.add(db_project)
     db.commit()
     db.refresh(db_project)
     try:
-        await save_file_and_schema(db, db_project.id, content_file, content_schema_json, models.FileType.CONTENT)
+        if content_file:
+            await save_file_and_schema(db, db_project.id, content_file, content_schema_json, models.FileType.CONTENT)
+        if interaction_file:
+            await save_file_and_schema(
+                db, db_project.id, interaction_file, interaction_schema_json, models.FileType.INTERACTION
+            )
     except Exception as e:
+        db.rollback()
         db_project.status = models.ProjectStatus.ERROR
         db.commit()
-        raise HTTPException(status_code=500, detail=f"Error processing files: {e}")
-    background_db = database.SessionLocal()
-    background_tasks.add_task(process_project, db_project.id, background_db)
-    db.refresh(db_project)
-    return db_project
-
-
-async def _create_hybrid_project_from_uploads(
-    *,
-    background_tasks: BackgroundTasks,
-    current_user_id: int,
-    db: Session,
-    project_name: str,
-    content_file: UploadFile,
-    interaction_file: UploadFile,
-    content_schema: Dict[str, Any],
-    interaction_schema: Dict[str, Any],
-) -> models.RecommenderProject:
-    """Create a HYBRID project (content + interactions) and queue training."""
-    content_schema_json = json.dumps(content_schema)
-    interaction_schema_json = json.dumps(interaction_schema)
-    next_id = get_next_project_id(db)
-    db_project = models.RecommenderProject(
-        id=next_id,
-        owner_id=current_user_id,
-        project_name=project_name,
-        status=models.ProjectStatus.PENDING,
-        model_type=models.ModelType.HYBRID,
-    )
-    db.add(db_project)
-    db.commit()
-    db.refresh(db_project)
-    try:
-        await save_file_and_schema(
-            db, db_project.id, content_file, content_schema_json, models.FileType.CONTENT
-        )
-        await save_file_and_schema(
-            db, db_project.id, interaction_file, interaction_schema_json, models.FileType.INTERACTION
-        )
-    except Exception as e:
-        db_project.status = models.ProjectStatus.ERROR
-        db.commit()
+        if isinstance(e, HTTPException):
+            raise
         raise HTTPException(status_code=500, detail=f"Error processing files: {e}")
 
-    background_db = database.SessionLocal()
-    background_tasks.add_task(process_project, db_project.id, background_db)
+    background_tasks.add_task(process_project, db_project.id)
     db.refresh(db_project)
     return db_project
 
 
 # --- Background Task for Model Training (Updated) ---
 
-async def process_project(project_id: int, db: Session):
+def _save_parameter_driven_artifacts(rec: ParameterDrivenRecommender, tmpdir: str) -> Dict[str, str]:
+    artifacts = {
+        "pd_transformer": os.path.join(tmpdir, "pd_transformer.pkl"),
+        "pd_data": os.path.join(tmpdir, "pd_data.csv"),
+    }
+    with open(artifacts["pd_transformer"], "wb") as f:
+        pickle.dump(rec.column_transformer, f)
+    rec.df.to_csv(artifacts["pd_data"], index=False)
+    if issparse(rec.feature_matrix_):
+        artifacts["pd_feature_matrix"] = os.path.join(tmpdir, "pd_feature_matrix.npz")
+        save_npz(artifacts["pd_feature_matrix"], rec.feature_matrix_)
+    else:
+        artifacts["pd_feature_matrix"] = os.path.join(tmpdir, "pd_feature_matrix.npy")
+        np.save(artifacts["pd_feature_matrix"], rec.feature_matrix_)
+    return artifacts
+
+
+def _item_feature_rows(df: pd.DataFrame, id_col: str, feature_cols: List[str]) -> List[Dict[str, Any]]:
+    """Feature-store rows: the non-empty features of each item, keyed by id_col."""
+    cols = [c for c in feature_cols if c in df.columns]
+    rows = []
+    for record in df[[id_col] + [c for c in cols if c != id_col]].to_dict("records"):
+        feats = {c: str(record[c]) for c in cols if str(record[c]) not in ("", "nan", "None")}
+        feats["item_id"] = str(record[id_col])
+        rows.append(feats)
+    return rows
+
+
+async def process_project(project_id: int):
     """
-    Background task to train models from Content.py and Collaborative.py
-    and register them with MLflow.
+    Background task: train the project's model, then announce it on Kafka and to webhooks.
+    Training is CPU-bound, so it runs in a worker thread to keep the API responsive.
     """
+    summary = await run_in_threadpool(_train_project, project_id)
+    if not summary:
+        return
+
+    await emit_event({
+        "event_type": "training_completed",
+        "source_service": "fastapi-recommender",
+        "project_id": project_id,
+        "user_id": summary["owner_id"] if summary["owner_id"] != -1 else None,
+        "metadata": {k: summary[k] for k in ("project_name", "model_type", "mlflow_model_name")},
+    })
+    await notify_webhooks("model_ready", {
+        "project_id": project_id,
+        "project_name": summary["project_name"],
+        "model_type": summary["model_type"],
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+    })
+
+
+def _train_project(project_id: int) -> Optional[Dict[str, Any]]:
+    """Train and register the project's model. Returns a summary, or None if training failed."""
     print(f"[Task {project_id}]: Started processing...")
+    db = database.SessionLocal()
     db_project = None
     try:
         db_project = db.query(models.RecommenderProject).filter(models.RecommenderProject.id == project_id).first()
@@ -1339,15 +1331,14 @@ async def process_project(project_id: int, db: Session):
         db_project.status = models.ProjectStatus.PROCESSING
         db.commit()
 
-        # --- Load files and schemas (Unchanged) ---
         files = db_project.uploaded_files
         content_file = next((f for f in files if f.file_type == models.FileType.CONTENT), None)
         interaction_file = next((f for f in files if f.file_type == models.FileType.INTERACTION), None)
 
         df_content, df_interaction = None, None
         content_schema, interaction_schema = {}, {}
-        all_schemas_map = {} 
-        
+        all_schemas_map = {}
+
         if content_file:
             cpath = _resolve_uploaded_file_path(content_file, db)
             if not cpath:
@@ -1360,9 +1351,11 @@ async def process_project(project_id: int, db: Session):
             content_schema['feature_cols'] = [s.user_csv_column for s in content_file.schema_mappings if s.app_schema_key == 'feature_col' and (s.user_csv_column or '').strip()]
             if 'target_column' not in content_schema:
                 content_schema['target_column'] = next((s.user_csv_column for s in content_file.schema_mappings if s.app_schema_key == 'target_column' and (s.user_csv_column or '').strip()), None)
-            # If target_column set but no feature_cols (single-dataset simple flow), use all other columns
-            if content_schema.get('target_column') and not content_schema.get('feature_cols'):
-                content_schema['feature_cols'] = [c for c in df_content.columns if c != content_schema['target_column']]
+            # No feature columns chosen: use every column that isn't the target (or, without a target, the ID and title)
+            if not content_schema.get('feature_cols'):
+                target_column = content_schema.get('target_column')
+                skip = {target_column} if target_column else {content_schema.get('item_id'), content_schema.get('item_title')}
+                content_schema['feature_cols'] = [c for c in df_content.columns if c not in skip]
             all_schemas_map['content'] = content_schema
 
         if interaction_file:
@@ -1380,7 +1373,7 @@ async def process_project(project_id: int, db: Session):
                 df_interaction[schema_map['item_id']] = df_interaction[schema_map['item_id']].astype(str)
             interaction_schema = schema_map
             all_schemas_map['interaction'] = interaction_schema
-            
+
         # Ensure content item_ids are strings if they exist
         if df_content is not None and 'item_id' in content_schema:
             df_content[content_schema['item_id']] = df_content[content_schema['item_id']].astype(str)
@@ -1400,13 +1393,12 @@ async def process_project(project_id: int, db: Session):
         # --- Artifacts will be saved here ---
         with tempfile.TemporaryDirectory() as tmpdir:
             artifacts = {}
-            
-            # --- Save model_type config (Unchanged) ---
+
             model_type_config_path = os.path.join(tmpdir, "model_type.json")
             with open(model_type_config_path, 'w') as f:
                 json.dump({"model_type": model_type, "schemas": all_schemas_map}, f)
             artifacts["model_type_config"] = model_type_config_path
-            
+
             # --- Train Parameter-Driven Model (single dataset, target + feature columns) ---
             if model_type == models.ModelType.PARAMETER_DRIVEN:
                 if not content_schema.get("target_column"):
@@ -1418,27 +1410,14 @@ async def process_project(project_id: int, db: Session):
                 print(f"[Task {project_id}]: Fitting ParameterDrivenRecommender...")
                 pd_recommender = ParameterDrivenRecommender()
                 pd_recommender.fit(df_content, content_schema)
-                artifacts["pd_transformer"] = os.path.join(tmpdir, "pd_transformer.pkl")
-                if issparse(pd_recommender.feature_matrix_):
-                    artifacts["pd_feature_matrix"] = os.path.join(tmpdir, "pd_feature_matrix.npz")
-                    save_npz(artifacts["pd_feature_matrix"], pd_recommender.feature_matrix_)
-                else:
-                    artifacts["pd_feature_matrix"] = os.path.join(tmpdir, "pd_feature_matrix.npy")
-                    np.save(artifacts["pd_feature_matrix"], pd_recommender.feature_matrix_)
-                artifacts["pd_data"] = os.path.join(tmpdir, "pd_data.csv")
-                with open(artifacts["pd_transformer"], "wb") as f:
-                    pickle.dump(pd_recommender.column_transformer, f)
-                pd_recommender.df.to_csv(artifacts["pd_data"], index=False)
-                print(f"[Task {project_id}]: Saved Parameter-driven model artifacts.")
-                # Collect for vector-store + feature-store
+                artifacts.update(_save_parameter_driven_artifacts(pd_recommender, tmpdir))
                 _dense = to_dense_for_index(pd_recommender.feature_matrix_)
                 if _dense is not None:
                     _vec_items_ids = pd_recommender.df[pd_recommender.target_col].astype(str).tolist()
                     _vec_items_mat = _dense
-                for _, _row in pd_recommender.df.iterrows():
-                    _feat = {c: str(_row[c]) for c in pd_recommender.feature_cols if c in _row.index and str(_row.get(c, "")) not in ("", "nan", "None")}
-                    _feat["item_id"] = str(_row[pd_recommender.target_col])
-                    _fs_item_rows.append(_feat)
+                _fs_item_rows = _item_feature_rows(
+                    pd_recommender.df, pd_recommender.target_col, pd_recommender.feature_cols
+                )
 
             # --- Train Content-Based Model (content-only; hybrid uses ParameterDriven) ---
             if model_type == models.ModelType.CONTENT:
@@ -1456,17 +1435,13 @@ async def process_project(project_id: int, db: Session):
                 with open(artifacts["cb_indices"], 'wb') as f: pickle.dump(cb_recommender.indices, f)
                 cb_recommender.df.to_csv(artifacts["cb_data"], index=False)
                 print(f"[Task {project_id}]: Saved Content model artifacts.")
-                # Collect for vector-store + feature-store
-                if cb_recommender.tfidf_matrix is not None:
-                    _dense = to_dense_for_index(cb_recommender.tfidf_matrix)
-                    if _dense is not None:
-                        _vec_items_ids = cb_recommender.df[content_schema["item_id"]].astype(str).tolist()
-                        _vec_items_mat = _dense
-                _feat_cols = content_schema.get("feature_cols") or []
-                for _, _row in cb_recommender.df.iterrows():
-                    _feat = {c: str(_row[c]) for c in _feat_cols if c in _row.index and str(_row.get(c, "")) not in ("", "nan", "None")}
-                    _feat["item_id"] = str(_row[content_schema["item_id"]])
-                    _fs_item_rows.append(_feat)
+                _dense = to_dense_for_index(cb_recommender.tfidf_matrix)
+                if _dense is not None:
+                    _vec_items_ids = cb_recommender.df[content_schema["item_id"]].astype(str).tolist()
+                    _vec_items_mat = _dense
+                _fs_item_rows = _item_feature_rows(
+                    cb_recommender.df, content_schema["item_id"], content_schema["feature_cols"]
+                )
 
             # --- Train Hybrid: join Dataset1 (content) + Dataset2 (ratings) on common key, then ParameterDriven ---
             # Hybrid = recommendations by selected features from dataset 1 + selected rating from dataset 2.
@@ -1506,36 +1481,23 @@ async def process_project(project_id: int, db: Session):
                 print(f"[Task {project_id}]: Fitting Hybrid (joined data + ParameterDriven)...")
                 pd_recommender = ParameterDrivenRecommender()
                 pd_recommender.fit(df_joined, hybrid_schema)
-                artifacts["pd_transformer"] = os.path.join(tmpdir, "pd_transformer.pkl")
-                if issparse(pd_recommender.feature_matrix_):
-                    artifacts["pd_feature_matrix"] = os.path.join(tmpdir, "pd_feature_matrix.npz")
-                    save_npz(artifacts["pd_feature_matrix"], pd_recommender.feature_matrix_)
-                else:
-                    artifacts["pd_feature_matrix"] = os.path.join(tmpdir, "pd_feature_matrix.npy")
-                    np.save(artifacts["pd_feature_matrix"], pd_recommender.feature_matrix_)
-                artifacts["pd_data"] = os.path.join(tmpdir, "pd_data.csv")
-                with open(artifacts["pd_transformer"], "wb") as f:
-                    pickle.dump(pd_recommender.column_transformer, f)
-                pd_recommender.df.to_csv(artifacts["pd_data"], index=False)
+                artifacts.update(_save_parameter_driven_artifacts(pd_recommender, tmpdir))
                 artifacts["cb_data"] = os.path.join(tmpdir, "cb_data.csv")
                 df_joined.to_csv(artifacts["cb_data"], index=False)
-                print(f"[Task {project_id}]: Saved Hybrid (joined content+ratings, ParameterDriven) artifacts.")
-                # Collect for vector-store + feature-store
                 _dense = to_dense_for_index(pd_recommender.feature_matrix_)
                 if _dense is not None:
                     _vec_items_ids = pd_recommender.df[pd_recommender.target_col].astype(str).tolist()
                     _vec_items_mat = _dense
-                for _, _row in pd_recommender.df.iterrows():
-                    _feat = {c: str(_row[c]) for c in pd_recommender.feature_cols if c in _row.index and str(_row.get(c, "")) not in ("", "nan", "None")}
-                    _feat["item_id"] = str(_row[pd_recommender.target_col])
-                    _fs_item_rows.append(_feat)
+                _fs_item_rows = _item_feature_rows(
+                    pd_recommender.df, pd_recommender.target_col, pd_recommender.feature_cols
+                )
 
             # --- Train Collaborative Filtering Model ---
             if model_type == models.ModelType.COLLABORATIVE:
                 print(f"[Task {project_id}]: Fitting CollaborativeFilteringRecommender...")
                 cf_recommender = CollaborativeFilteringRecommender(n_components=50)
                 cf_recommender.fit(df_interaction, interaction_schema)
-                
+
                 # Define and save CF artifacts
                 artifacts["cf_user_features"] = os.path.join(tmpdir, "cf_user_features.npy")
                 artifacts["cf_item_features"] = os.path.join(tmpdir, "cf_item_features.npy")
@@ -1576,7 +1538,6 @@ async def process_project(project_id: int, db: Session):
                 os.path.join(_BACK2_DIR, "dynamic_recommender.py"),
                 os.path.join(_BACK2_DIR, "Content.py"),
                 os.path.join(_BACK2_DIR, "Collaborative.py"),
-                os.path.join(_BACK2_DIR, "Hybrid.py"),
                 os.path.join(_BACK2_DIR, "ParameterDriven.py"),
             ]
             mlflow.pyfunc.save_model(
@@ -1587,7 +1548,20 @@ async def process_project(project_id: int, db: Session):
             )
             print(f"[Task {project_id}]: Model saved to {saved_model_path}")
 
-            # Snapshot trained model as an immutable registry version.
+            # --- Build Vector Store indexes ---
+            try:
+                vec_index_dir = os.path.join(saved_model_path, "vector_index")
+                vstore = ProjectVectorStore(vec_index_dir)
+                if _vec_items_ids and _vec_items_mat is not None:
+                    ok = vstore.build_items_index(_vec_items_ids, _vec_items_mat)
+                    print(f"[Task {project_id}]: Vector store items index built ({len(_vec_items_ids)} items). ok={ok}")
+                if _vec_users_ids and _vec_users_mat is not None:
+                    ok = vstore.build_users_index(_vec_users_ids, _vec_users_mat)
+                    print(f"[Task {project_id}]: Vector store users index built ({len(_vec_users_ids)} users). ok={ok}")
+            except Exception as _ve:
+                print(f"[Task {project_id}]: Vector store build error (non-fatal): {_ve}")
+
+            # Snapshot the model and its vector index as an immutable registry version.
             registry_project_dir = os.path.join(PROJECT_MODELS_DIR, "registry", f"project_{project_id}")
             os.makedirs(registry_project_dir, exist_ok=True)
             last_reg = (
@@ -1601,20 +1575,6 @@ async def process_project(project_id: int, db: Session):
             if os.path.isdir(snapshot_path):
                 shutil.rmtree(snapshot_path)
             shutil.copytree(saved_model_path, snapshot_path)
-
-            # --- Build Vector Store indexes ---
-            try:
-                evict_vector_store(project_id)
-                vec_index_dir = os.path.join(saved_model_path, "vector_index")
-                vstore = ProjectVectorStore(vec_index_dir)
-                if _vec_items_ids and _vec_items_mat is not None:
-                    ok = vstore.build_items_index(_vec_items_ids, _vec_items_mat)
-                    print(f"[Task {project_id}]: Vector store items index built ({len(_vec_items_ids)} items). ok={ok}")
-                if _vec_users_ids and _vec_users_mat is not None:
-                    ok = vstore.build_users_index(_vec_users_ids, _vec_users_mat)
-                    print(f"[Task {project_id}]: Vector store users index built ({len(_vec_users_ids)} users). ok={ok}")
-            except Exception as _ve:
-                print(f"[Task {project_id}]: Vector store build error (non-fatal): {_ve}")
 
             # --- Materialise Feature Store (delete first so bulk insert is idempotent) ---
             try:
@@ -1641,8 +1601,8 @@ async def process_project(project_id: int, db: Session):
             model_path=snapshot_path,
             metrics={
                 "trained_at": datetime.now(timezone.utc).isoformat(),
-                "project_status": str(db_project.status),
-                "model_type": str(db_project.model_type),
+                "project_status": db_project.status,
+                "model_type": db_project.model_type,
             },
         )
 
@@ -1657,47 +1617,26 @@ async def process_project(project_id: int, db: Session):
         _ensure_serving_control(db, project_id)
         print(f"[Task {project_id}]: Processing complete.")
 
-        # --- Send Kafka event for training completion ---
-        try:
-            event_id = await emit_event({
-                "event_type": "training_completed",
-                "source_service": "fastapi-recommender",
-                "api_route": "/agent/v1/train-preset",
-                "project_id": db_project.id,
-                "user_id": db_project.owner_id if db_project.owner_id != -1 else None,
-                "metadata": {
-                    "project_name": db_project.project_name,
-                    "model_type": str(db_project.model_type),
-                    "mlflow_model_name": db_project.mlflow_model_name,
-                },
-            })
-            if event_id:
-                print(f"[Task {project_id}]: Emitted Kafka event for training completion (event_id={event_id}).")
-            else:
-                print(f"[Task {project_id}]: Kafka event was not emitted (producer unavailable or validation failed).")
-        except Exception as event_err:
-            print(f"[Task {project_id}]: Failed to emit Kafka event - {event_err}")
-
-        # --- Send webhook notification ---
-        try:
-            await notify_webhooks("model_ready", {
-                "project_id": db_project.id,
-                "project_name": db_project.project_name,
-                "model_type": db_project.model_type,
-                "timestamp": str(datetime.utcnow()),
-            })
-        except Exception as notify_err:
-            print(f"[Task {project_id}]: Failed to notify webhooks - {notify_err}")
+        return {
+            "owner_id": db_project.owner_id,
+            "project_name": db_project.project_name,
+            "model_type": db_project.model_type,
+            "mlflow_model_name": db_project.mlflow_model_name,
+        }
 
     except Exception as e:
-        import traceback
         print(f"[Task {project_id}]: ERROR processing project. {e}")
         traceback.print_exc()
+        db.rollback()
         if db_project:
             db_project.status = models.ProjectStatus.ERROR
             db.commit()
+        return None
     finally:
         db.close()
+        evict_vector_store(project_id)
+        _api_cache.clear()
+
 
 @app.post("/create-project/", response_model=schemas.RecommenderProject)
 async def create_project(
@@ -1717,49 +1656,39 @@ async def create_project(
     if interaction_file and not interaction_schema_json:
         raise HTTPException(status_code=400, detail="Interaction schema is required if interaction file is provided.")
 
-    model_type = None
+    content_schema: Dict[str, Any] = {}
+    for label, raw in (("content", content_schema_json), ("interaction", interaction_schema_json)):
+        if not raw:
+            continue
+        try:
+            parsed = json.loads(raw)
+        except json.JSONDecodeError:
+            parsed = None
+        if not isinstance(parsed, dict):
+            raise HTTPException(status_code=400, detail=f"Invalid schema JSON for the {label} file.")
+        if label == "content":
+            content_schema = parsed
+
     if content_file and interaction_file:
         model_type = models.ModelType.HYBRID
     elif interaction_file:
         model_type = models.ModelType.COLLABORATIVE
-    elif content_file:
-        # Single dataset: parameter-driven if schema has target_column
-        try:
-            content_schema = json.loads(content_schema_json)
-            if content_schema.get("target_column"):
-                model_type = models.ModelType.PARAMETER_DRIVEN  # feature_cols optional (default: all other columns)
-            else:
-                model_type = models.ModelType.CONTENT
-        except (json.JSONDecodeError, TypeError):
-            model_type = models.ModelType.CONTENT
+    elif content_schema.get("target_column"):
+        model_type = models.ModelType.PARAMETER_DRIVEN  # feature_cols optional (default: all other columns)
+    else:
+        model_type = models.ModelType.CONTENT
 
-    next_id = get_next_project_id(db)
-    db_project = models.RecommenderProject(
-        id=next_id,
-        owner_id=current_user_id,
+    return await _create_project_from_uploads(
+        background_tasks=background_tasks,
+        current_user_id=current_user_id,
+        db=db,
         project_name=project_name,
-        status=models.ProjectStatus.PENDING,
-        model_type=model_type
+        model_type=model_type,
+        content_file=content_file,
+        content_schema_json=content_schema_json,
+        interaction_file=interaction_file,
+        interaction_schema_json=interaction_schema_json,
     )
-    db.add(db_project)
-    db.commit()
-    db.refresh(db_project)
-    
-    try:
-        if content_file:
-            await save_file_and_schema(db, db_project.id, content_file, content_schema_json, models.FileType.CONTENT)
-        if interaction_file:
-            await save_file_and_schema(db, db_project.id, interaction_file, interaction_schema_json, models.FileType.INTERACTION)
-    except Exception as e:
-        db_project.status = models.ProjectStatus.ERROR
-        db.commit()
-        raise HTTPException(status_code=500, detail=f"Error processing files: {e}")
-
-    background_db = database.SessionLocal()
-    background_tasks.add_task(process_project, db_project.id, background_db)
-    
-    db.refresh(db_project)
-    return db_project
 
 
 @app.post("/project/{project_id}/retrain")
@@ -1775,8 +1704,7 @@ def retrain_project(
         raise HTTPException(status_code=400, detail="Project has no uploaded files. Cannot retrain.")
     db_project.status = models.ProjectStatus.PROCESSING
     db.commit()
-    background_db = database.SessionLocal()
-    background_tasks.add_task(process_project, project_id, background_db)
+    background_tasks.add_task(process_project, project_id)
     return {"message": "Retrain started.", "status": "processing"}
 
 
@@ -1794,7 +1722,7 @@ def get_projects(
             models.RecommenderProject.owner_id.is_(None),
             models.RecommenderProject.owner_id == 0,
         )
-    ).all()
+    ).order_by(desc(models.RecommenderProject.id)).all()
     return projects
 
 
@@ -2008,12 +1936,10 @@ def delete_project(
     db.query(models.ServingControl).filter(models.ServingControl.project_id == project_id).delete()
     db.commit()
     evict_vector_store(project_id)
-    try:
-        registry_project_dir = os.path.join(PROJECT_MODELS_DIR, "registry", f"project_{project_id}")
-        if os.path.isdir(registry_project_dir):
-            shutil.rmtree(registry_project_dir)
-    except Exception:
-        pass
+    _api_cache.clear()
+    # Project ids are reused, so nothing of the old model may stay on disk.
+    shutil.rmtree(os.path.join(PROJECT_MODELS_DIR, f"project_{project_id}"), ignore_errors=True)
+    shutil.rmtree(os.path.join(PROJECT_MODELS_DIR, "registry", f"project_{project_id}"), ignore_errors=True)
     try:
         FeatureStore.delete_project_features(db, project_id)
     except Exception:
@@ -2163,7 +2089,7 @@ def get_project_data(project_id: int, user_id: int, db: Session, file_type: mode
     db_project = get_project_for_user(project_id, user_id, db)
     if db_project.status != models.ProjectStatus.READY:
         raise HTTPException(status_code=400, detail="Project is not ready.")
-    
+
     file = next((f for f in db_project.uploaded_files if f.file_type == file_type), None)
     if not file:
         raise HTTPException(status_code=404, detail=f"{file_type} file not found for this project.")
@@ -2397,7 +2323,7 @@ def get_project_context_options(
         "feature_columns": [fc.model_dump() for fc in feature_columns],
         "target_values": target_values,
     }
-    _api_cache.set(cache_key, payload, ttl_seconds=API_CACHE_TTL_SECONDS)
+    _api_cache.set(cache_key, payload)
     return schemas.ContextOptionsResponse(**payload)
 
 
@@ -2439,7 +2365,7 @@ def normalize_context_to_project_columns(
 
 
 @app.get("/project/{project_id}/recommendations", response_model=schemas.RecommendationResponse)
-async def get_recommendations(
+def get_recommendations(
     request: Request,
     project_id: int,
     background_tasks: BackgroundTasks,
@@ -2484,7 +2410,7 @@ async def get_recommendations(
         return schemas.RecommendationResponse(**cached_resp)
 
     try:
-        pred = await _predict_project(
+        recs = _predict_project(
             db=db,
             current_user_id=current_user_id,
             project_id=project_id,
@@ -2492,49 +2418,32 @@ async def get_recommendations(
             item_title=item_title,
             user_id=user_id,
             n=n,
-        )
-        recs = pred.get("recommendations") if isinstance(pred, dict) else []
-        if not isinstance(recs, list):
-            recs = []
-
-        preview = []
-        for r in recs[:5]:
-            if isinstance(r, dict):
-                preview.append({"item_id": r.get("id"), "title": r.get("title"), "score": r.get("score")})
-            else:
-                preview.append({"item_id": None, "title": str(r), "score": None})
-
-        background_tasks.add_task(emit_event_bg, {
-            "event_type": "recommendation_served",
-            "source_service": "fastapi-recommender",
-            "api_route": f"/project/{project_id}/recommendations",
-            "project_id": project_id,
-            "user_id": user_id,
-            "_raw_api_key": None,
-            "recommendation_count": len(recs),
-            "recommendations_preview": preview,
-            "metadata": {},
-        })
-
-        response_payload = {
-            "input_item_title": item_title if model_type not in (models.ModelType.PARAMETER_DRIVEN, models.ModelType.HYBRID) else None,
-            "input_user_id": user_id if model_type == models.ModelType.COLLABORATIVE else None,
-            "model_type": model_type,
-            "recommendations": recs,
-        }
-        _api_cache.set(cache_key, response_payload, ttl_seconds=API_CACHE_TTL_SECONDS)
-        return schemas.RecommendationResponse(
-            input_item_title=item_title if model_type not in (models.ModelType.PARAMETER_DRIVEN, models.ModelType.HYBRID) else None,
-            input_user_id=user_id if model_type == models.ModelType.COLLABORATIVE else None,
-            model_type=model_type,
-            recommendations=recs
-        )
-
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
+        )["recommendations"]
+    except HTTPException:
+        raise
     except Exception as e:
         print(f"Error loading model or predicting: {e}")
         raise HTTPException(status_code=500, detail=f"Error generating recommendations: {e}")
+
+    # The webhooks service logs its own event (with the app name) for calls it proxies here.
+    if current_user_id != -1:
+        _queue_recommendation_event(
+            background_tasks,
+            api_route=f"/project/{project_id}/recommendations",
+            project_id=project_id,
+            user_id=user_id,
+            recommendations=recs,
+            metadata={},
+        )
+
+    response_payload = {
+        "input_item_title": item_title if model_type == models.ModelType.CONTENT else None,
+        "input_user_id": user_id if model_type == models.ModelType.COLLABORATIVE else None,
+        "model_type": model_type,
+        "recommendations": recs,
+    }
+    _api_cache.set(cache_key, response_payload)
+    return schemas.RecommendationResponse(**response_payload)
 
 
 # =========================
@@ -2650,7 +2559,8 @@ def _auto_pick_projects_for_domains(
     2) Otherwise, inspect the trained content schema mapping (`target_column`) and pick a
        READY PARAMETER_DRIVEN/HYBRID project whose `target_column` matches the domain's expected target.
 
-    Prefers HYBRID -> PARAMETER_DRIVEN -> CONTENT -> COLLABORATIVE.
+    Prefers HYBRID -> PARAMETER_DRIVEN -> CONTENT -> COLLABORATIVE. Domains without a match are left
+    out rather than answered from an unrelated project.
     """
     if not domains:
         return {}
@@ -2664,16 +2574,12 @@ def _auto_pick_projects_for_domains(
         ),
     ).all()
 
-    def _pref(mt: Any) -> int:
-        if str(mt) == str(models.ModelType.HYBRID):
-            return 0
-        if str(mt) == str(models.ModelType.PARAMETER_DRIVEN):
-            return 1
-        if str(mt) == str(models.ModelType.CONTENT):
-            return 2
-        if str(mt) == str(models.ModelType.COLLABORATIVE):
-            return 3
-        return 10
+    preference = {
+        models.ModelType.HYBRID.value: 0,
+        models.ModelType.PARAMETER_DRIVEN.value: 1,
+        models.ModelType.CONTENT.value: 2,
+        models.ModelType.COLLABORATIVE.value: 3,
+    }
 
     desired_target_by_domain = {
         "logistics_carriers": "carrier_name",
@@ -2719,33 +2625,19 @@ def _auto_pick_projects_for_domains(
                     p
                     for p in candidates
                     if desired_target in project_target_columns.get(int(p.id), set())
-                    and str(p.model_type) in (
-                        str(models.ModelType.PARAMETER_DRIVEN),
-                        str(models.ModelType.HYBRID),
-                    )
+                    and p.model_type in (models.ModelType.PARAMETER_DRIVEN, models.ModelType.HYBRID)
                 ]
-
-        # 3) Last resort: any trained project of relevant model types
-        if not domain_candidates:
-            domain_candidates = [
-                p
-                for p in candidates
-                if str(p.model_type) in (
-                    str(models.ModelType.PARAMETER_DRIVEN),
-                    str(models.ModelType.HYBRID),
-                )
-            ]
 
         if not domain_candidates:
             continue
 
-        domain_candidates.sort(key=lambda p: (_pref(p.model_type), -int(p.id)))
+        domain_candidates.sort(key=lambda p: (preference.get(p.model_type, 10), -int(p.id)))
         out[str(domain_slug)] = int(domain_candidates[0].id)
 
     return out
 
 
-async def _predict_project(
+def _predict_project(
     *,
     db: Session,
     current_user_id: int,
@@ -2834,7 +2726,7 @@ async def _predict_project(
 
 
 @app.post("/agent/v1/domain/{domain_slug}/recommend")
-async def agent_domain_recommend(
+def agent_domain_recommend(
     domain_slug: str,
     req: AgentDomainRecommendRequest,
     background_tasks: BackgroundTasks,
@@ -2847,7 +2739,7 @@ async def agent_domain_recommend(
         project_id=int(req.project_id),
         context=req.context,
     )
-    pred = await _predict_project(
+    pred = _predict_project(
         db=db,
         current_user_id=current_user_id,
         project_id=req.project_id,
@@ -2857,28 +2749,14 @@ async def agent_domain_recommend(
         n=req.n,
     )
 
-    recs = pred.get("recommendations") if isinstance(pred, dict) else []
-    if not isinstance(recs, list):
-        recs = []
-
-    preview = []
-    for r in recs[:5]:
-        if isinstance(r, dict):
-            preview.append({"item_id": r.get("id"), "title": r.get("title"), "score": r.get("score")})
-        else:
-            preview.append({"item_id": None, "title": str(r), "score": None})
-
-    background_tasks.add_task(emit_event_bg, {
-        "event_type": "recommendation_served",
-        "source_service": "fastapi-recommender",
-        "api_route": f"/agent/v1/domain/{domain_slug}/recommend",
-        "project_id": req.project_id,
-        "user_id": req.user_id,
-        "_raw_api_key": None,
-        "recommendation_count": len(recs),
-        "recommendations_preview": preview,
-        "metadata": {"domain_slug": domain_slug},
-    })
+    _queue_recommendation_event(
+        background_tasks,
+        api_route=f"/agent/v1/domain/{domain_slug}/recommend",
+        project_id=req.project_id,
+        user_id=req.user_id,
+        recommendations=pred["recommendations"],
+        metadata={"domain_slug": domain_slug},
+    )
 
     return {
         "domain_slug": domain_slug,
@@ -2888,7 +2766,7 @@ async def agent_domain_recommend(
 
 
 @app.post("/agent/v1/orchestrate")
-async def agent_orchestrate(
+def agent_orchestrate(
     req: AgentOrchestrateRequest,
     current_user_id: int = Depends(get_current_user_id),
     db: Session = Depends(database.get_db),
@@ -2946,7 +2824,7 @@ async def agent_orchestrate(
             context=feature_context,
         )
 
-        pred = await _predict_project(
+        pred = _predict_project(
             db=db,
             current_user_id=current_user_id,
             project_id=project_id,
@@ -2968,7 +2846,7 @@ async def agent_orchestrate(
 
 
 @app.post("/agent/v1/recommend")
-async def agent_single_recommend(
+def agent_single_recommend(
     req: AgentSingleRecommendRequest,
     background_tasks: BackgroundTasks,
     current_user_id: int = Depends(get_current_user_id),
@@ -3029,7 +2907,7 @@ async def agent_single_recommend(
             context=req.context,
         )
 
-        pred = await _predict_project(
+        pred = _predict_project(
             db=db,
             current_user_id=current_user_id,
             project_id=project_id,
@@ -3046,59 +2924,38 @@ async def agent_single_recommend(
             }
         )
 
-    total_recs = sum(
-        len((block or {}).get("recommendations") or [])
-        for block in results
-        if isinstance(block, dict)
+    _queue_recommendation_event(
+        background_tasks,
+        api_route="/agent/v1/recommend",
+        project_id=results[0]["project_id"] if results else None,
+        user_id=req.user_id,
+        recommendations=[r for block in results for r in block["recommendations"]],
+        metadata={"target_domain": req.target_domain, "correlation_id": req.correlation_id},
     )
-    first_block = results[0] if results and isinstance(results[0], dict) else {}
-    first_recs = first_block.get("recommendations") or []
-    preview = []
-    for r in first_recs[:5]:
-        if isinstance(r, dict):
-            preview.append({"item_id": r.get("id"), "title": r.get("title"), "score": r.get("score")})
-        else:
-            preview.append({"item_id": None, "title": str(r), "score": None})
-
-    background_tasks.add_task(emit_event_bg, {
-        "event_type": "recommendation_served",
-        "source_service": "fastapi-recommender",
-        "api_route": "/agent/v1/recommend",
-        "project_id": first_block.get("project_id"),
-        "user_id": req.user_id,
-        "_raw_api_key": None,
-        "recommendation_count": total_recs,
-        "recommendations_preview": preview,
-        "metadata": {
-            "target_domain": req.target_domain,
-            "correlation_id": req.correlation_id,
-        },
-    })
 
     response_payload = {"correlation_id": req.correlation_id, "results": results}
-    _api_cache.set(cache_key, response_payload, ttl_seconds=API_CACHE_TTL_SECONDS)
+    _api_cache.set(cache_key, response_payload)
     return response_payload
 
 
 @app.get("/agent/v1/presets")
 def agent_list_presets():
-    """List bundled agent datasets (CSV paths under backend/agent_datasets/)."""
-    presets: List[Dict[str, Any]] = []
-    for preset_id, cfg in AGENT_PRESETS.items():
-        content_csv = cfg.get("content_csv") or cfg.get("csv")
-        interaction_csv = cfg.get("interaction_csv")
-        path = os.path.join(AGENT_DATASETS_DIR, content_csv) if content_csv else ""
-        presets.append(
+    """List bundled agent datasets (CSV files under backend/agent_datasets/)."""
+    return {
+        "presets": [
             {
                 "preset": preset_id,
                 "domain_slug": cfg["domain_slug"],
                 "description": cfg["description"],
-                "content_csv": content_csv,
-                "interaction_csv": interaction_csv,
-                "available": os.path.isfile(path),
+                "content_csv": cfg["content_csv"],
+                "interaction_csv": cfg["interaction_csv"],
+                "available": all(
+                    os.path.isfile(os.path.join(AGENT_DATASETS_DIR, cfg[key])) for key in ("content_csv", "interaction_csv")
+                ),
             }
-        )
-    return {"presets": presets}
+            for preset_id, cfg in AGENT_PRESETS.items()
+        ]
+    }
 
 
 @app.get("/agent/v1/context-options", response_model=schemas.AgentContextOptionsResponse)
@@ -3141,13 +2998,64 @@ def agent_context_options_by_domain(
         "feature_columns": [fc.model_dump() for fc in (inner.feature_columns or [])],
         "target_values": inner.target_values,
     }
-    _api_cache.set(cache_key, payload, ttl_seconds=API_CACHE_TTL_SECONDS)
+    _api_cache.set(cache_key, payload)
     return schemas.AgentContextOptionsResponse(
         project_id=int(pid),
         domain_slug=str(domain_slug),
         target_column=inner.target_column,
         feature_columns=inner.feature_columns,
         target_values=inner.target_values,
+    )
+
+
+LOGISTICS_DOMAINS = ("logistics_carriers", "logistics_lanes", "logistics_warehouses")
+
+
+def _timestamp() -> str:
+    return datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+
+
+def _get_preset(domain_slug: str) -> Dict[str, Any]:
+    cfg = AGENT_PRESETS.get(domain_slug)
+    if not cfg:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unknown domain: {domain_slug}. Use one of: {', '.join(AGENT_PRESETS)}.",
+        )
+    return cfg
+
+
+def _bundled_csv(filename: str) -> UploadFile:
+    """Open a CSV from backend/agent_datasets/ as if it had been uploaded."""
+    path = os.path.join(AGENT_DATASETS_DIR, filename)
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail=f"Dataset file missing on server: {filename}")
+    with open(path, "rb") as f:
+        return UploadFile(filename=filename, file=io.BytesIO(f.read()))
+
+
+async def _train_domain(
+    *,
+    background_tasks: BackgroundTasks,
+    current_user_id: int,
+    db: Session,
+    domain_slug: str,
+    project_name: str,
+    content_file: UploadFile,
+    interaction_file: Optional[UploadFile] = None,
+) -> models.RecommenderProject:
+    """Train a domain model with the preset's column mapping: hybrid with interactions, else parameter-driven."""
+    cfg = _get_preset(domain_slug)
+    return await _create_project_from_uploads(
+        background_tasks=background_tasks,
+        current_user_id=current_user_id,
+        db=db,
+        project_name=project_name,
+        model_type=models.ModelType.HYBRID if interaction_file else models.ModelType.PARAMETER_DRIVEN,
+        content_file=content_file,
+        content_schema_json=json.dumps(cfg["content_schema"]),
+        interaction_file=interaction_file,
+        interaction_schema_json=json.dumps(cfg["interaction_schema"]),
     )
 
 
@@ -3159,58 +3067,16 @@ async def agent_train_preset(
     current_user_id: int = Depends(get_current_user_id),
     db: Session = Depends(database.get_db),
 ):
-    """Train a parameter-driven model from a bundled CSV in backend/agent_datasets/."""
-    cfg = AGENT_PRESETS.get(preset)
-    if not cfg:
-        raise HTTPException(status_code=400, detail=f"Unknown preset: {preset}")
-    content_csv = cfg.get("content_csv") or cfg.get("csv")
-    if not content_csv:
-        raise HTTPException(status_code=400, detail=f"Preset '{preset}' missing content_csv.")
-
-    content_path = os.path.join(AGENT_DATASETS_DIR, content_csv)
-    if not os.path.isfile(content_path):
-        raise HTTPException(
-            status_code=404,
-            detail=f"Dataset file missing on server: {content_path}",
-        )
-
-    pn = (project_name or "").strip() or f"{preset}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
-    with open(content_path, "rb") as f:
-        data = f.read()
-    content_buf = io.BytesIO(data)
-    content_upload = UploadFile(filename=os.path.basename(content_path), file=content_buf)
-
-    interaction_csv = cfg.get("interaction_csv")
-    if interaction_csv:
-        interaction_path = os.path.join(AGENT_DATASETS_DIR, interaction_csv)
-        if not os.path.isfile(interaction_path):
-            raise HTTPException(
-                status_code=404,
-                detail=f"Interaction dataset file missing on server: {interaction_path}",
-            )
-        with open(interaction_path, "rb") as f:
-            idata = f.read()
-        interaction_buf = io.BytesIO(idata)
-        interaction_upload = UploadFile(filename=os.path.basename(interaction_path), file=interaction_buf)
-
-        return await _create_hybrid_project_from_uploads(
-            background_tasks=background_tasks,
-            current_user_id=current_user_id,
-            db=db,
-            project_name=pn,
-            content_file=content_upload,
-            interaction_file=interaction_upload,
-            content_schema=dict(cfg["content_schema"]),
-            interaction_schema=dict(cfg["interaction_schema"]),
-        )
-
-    return await _create_parameter_driven_project_from_upload(
+    """Train a hybrid model for one domain from the bundled CSVs in backend/agent_datasets/."""
+    cfg = _get_preset(preset)
+    return await _train_domain(
         background_tasks=background_tasks,
         current_user_id=current_user_id,
         db=db,
-        project_name=pn,
-        content_file=content_upload,
-        content_schema=dict(cfg["content_schema"]),
+        domain_slug=preset,
+        project_name=project_name.strip() or f"{preset}_{_timestamp()}",
+        content_file=_bundled_csv(cfg["content_csv"]),
+        interaction_file=_bundled_csv(cfg["interaction_csv"]),
     )
 
 
@@ -3223,28 +3089,14 @@ async def agent_train_upload(
     current_user_id: int = Depends(get_current_user_id),
     db: Session = Depends(database.get_db),
 ):
-    """
-    Train using the same schema as a known domain (columns must match the bundled template).
-    `domain` is `logistics_carriers` or `supply_chain_suppliers`.
-    """
-    cfg = AGENT_PRESETS.get(domain)
-    if not cfg:
-        raise HTTPException(
-            status_code=400,
-            detail=(
-                f"Unknown domain: {domain}. Use one of: "
-                "logistics_carriers, logistics_lanes, logistics_warehouses, "
-                "supply_chain_suppliers, supply_chain_materials, supply_chain_skus."
-            ),
-        )
-    pn = (project_name or "").strip() or f"{domain}_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}"
-    return await _create_parameter_driven_project_from_upload(
+    """Train one domain from an uploaded content CSV whose columns match the bundled dataset."""
+    return await _train_domain(
         background_tasks=background_tasks,
         current_user_id=current_user_id,
         db=db,
-        project_name=pn,
+        domain_slug=domain,
+        project_name=project_name.strip() or f"{domain}_{_timestamp()}",
         content_file=content_file,
-        content_schema=dict(cfg["content_schema"]),
     )
 
 
@@ -3255,49 +3107,21 @@ async def agent_train_logistics_all(
     current_user_id: int = Depends(get_current_user_id),
     db: Session = Depends(database.get_db),
 ):
-    """
-    Train all 3 logistics HYBRID recommenders (carriers + lanes + warehouses)
-    using bundled CSVs from `backend/agent_datasets/`.
-    """
-    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    """Train all 3 logistics hybrid recommenders (carriers + lanes + warehouses) from the bundled CSVs."""
+    ts = _timestamp()
     created: List[Dict[str, Any]] = []
-    for domain_slug in ["logistics_carriers", "logistics_lanes", "logistics_warehouses"]:
-        cfg = AGENT_PRESETS.get(domain_slug)
-        if not cfg:
-            continue
-        content_csv = cfg.get("content_csv") or cfg.get("csv")
-        interaction_csv = cfg.get("interaction_csv")
-        if not content_csv or not interaction_csv:
-            raise HTTPException(status_code=400, detail=f"Preset '{domain_slug}' must include content_csv and interaction_csv.")
-
-        content_path = os.path.join(AGENT_DATASETS_DIR, content_csv)
-        interaction_path = os.path.join(AGENT_DATASETS_DIR, interaction_csv)
-        if not os.path.isfile(content_path):
-            raise HTTPException(status_code=404, detail=f"Missing dataset on server: {content_path}")
-        if not os.path.isfile(interaction_path):
-            raise HTTPException(status_code=404, detail=f"Missing interaction dataset on server: {interaction_path}")
-
-        with open(content_path, "rb") as f:
-            content_data = f.read()
-        with open(interaction_path, "rb") as f:
-            interaction_data = f.read()
-
-        content_upload = UploadFile(filename=os.path.basename(content_path), file=io.BytesIO(content_data))
-        interaction_upload = UploadFile(filename=os.path.basename(interaction_path), file=io.BytesIO(interaction_data))
-
-        proj_name = f"{project_name_prefix}_{domain_slug}_{ts}"
-        db_project = await _create_hybrid_project_from_uploads(
+    for domain_slug in LOGISTICS_DOMAINS:
+        cfg = _get_preset(domain_slug)
+        db_project = await _train_domain(
             background_tasks=background_tasks,
             current_user_id=current_user_id,
             db=db,
-            project_name=proj_name,
-            content_file=content_upload,
-            interaction_file=interaction_upload,
-            content_schema=dict(cfg["content_schema"]),
-            interaction_schema=dict(cfg["interaction_schema"]),
+            domain_slug=domain_slug,
+            project_name=f"{project_name_prefix}_{domain_slug}_{ts}",
+            content_file=_bundled_csv(cfg["content_csv"]),
+            interaction_file=_bundled_csv(cfg["interaction_csv"]),
         )
-        created.append({"id": db_project.id, "domain_slug": domain_slug, "status": str(db_project.status)})
-
+        created.append({"id": db_project.id, "domain_slug": domain_slug, "status": db_project.status})
     return {"created": created, "bundle": "logistics_all"}
 
 
@@ -3315,32 +3139,27 @@ async def agent_train_logistics_upload(
     db: Session = Depends(database.get_db),
 ):
     """
-    Train all 3 logistics HYBRID recommenders from user-uploaded CSVs.
-    Upload templates must match the bundled dataset column names.
+    Train all 3 logistics hybrid recommenders from user-uploaded CSVs.
+    Column names must match the bundled datasets.
     """
-    ts = datetime.utcnow().strftime("%Y%m%d_%H%M%S")
+    ts = _timestamp()
+    uploads = (
+        ("logistics_carriers", carriers_content_file, carriers_interactions_file),
+        ("logistics_lanes", lanes_content_file, lanes_interactions_file),
+        ("logistics_warehouses", warehouses_content_file, warehouses_interactions_file),
+    )
     created: List[Dict[str, Any]] = []
-    domain_to_files = {
-        "logistics_carriers": (carriers_content_file, carriers_interactions_file),
-        "logistics_lanes": (lanes_content_file, lanes_interactions_file),
-        "logistics_warehouses": (warehouses_content_file, warehouses_interactions_file),
-    }
-    for domain_slug, (content_file, interaction_file) in domain_to_files.items():
-        cfg = AGENT_PRESETS.get(domain_slug)
-        if not cfg:
-            continue
-        proj_name = f"{project_name_prefix}_{domain_slug}_{ts}"
-        db_project = await _create_hybrid_project_from_uploads(
+    for domain_slug, content_file, interaction_file in uploads:
+        db_project = await _train_domain(
             background_tasks=background_tasks,
             current_user_id=current_user_id,
             db=db,
-            project_name=proj_name,
+            domain_slug=domain_slug,
+            project_name=f"{project_name_prefix}_{domain_slug}_{ts}",
             content_file=content_file,
             interaction_file=interaction_file,
-            content_schema=dict(cfg["content_schema"]),
-            interaction_schema=dict(cfg["interaction_schema"]),
         )
-        created.append({"id": db_project.id, "domain_slug": domain_slug, "status": str(db_project.status)})
+        created.append({"id": db_project.id, "domain_slug": domain_slug, "status": db_project.status})
     return {"created": created, "bundle": "logistics_upload"}
 
 
@@ -3554,7 +3373,6 @@ def system_operational_metrics(
     - experiment counts
     """
     # Projects
-    from sqlalchemy import or_, func as sqlfunc
     all_projects = db.query(models.RecommenderProject).filter(
         or_(
             models.RecommenderProject.owner_id == current_user_id,
@@ -3568,14 +3386,16 @@ def system_operational_metrics(
         s = str(p.status)
         status_counts[s] = status_counts.get(s, 0) + 1
 
-    # Model registry
-    champion_count = db.query(models.ModelRegistryEntry).filter(
-        models.ModelRegistryEntry.role == models.ModelRegistryRole.CHAMPION.value,
+    # Model registry (active versions of the projects above)
+    active_versions = db.query(models.ModelRegistryEntry).filter(
+        models.ModelRegistryEntry.project_id.in_([p.id for p in all_projects]),
         models.ModelRegistryEntry.retired_at.is_(None),
+    )
+    champion_count = active_versions.filter(
+        models.ModelRegistryEntry.role == models.ModelRegistryRole.CHAMPION.value
     ).count()
-    challenger_count = db.query(models.ModelRegistryEntry).filter(
-        models.ModelRegistryEntry.role == models.ModelRegistryRole.CHALLENGER.value,
-        models.ModelRegistryEntry.retired_at.is_(None),
+    challenger_count = active_versions.filter(
+        models.ModelRegistryEntry.role == models.ModelRegistryRole.CHALLENGER.value
     ).count()
 
     # Experiments

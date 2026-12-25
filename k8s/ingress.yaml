@@ -37,14 +37,7 @@ spec:
                 name: webhooks
                 port:
                   number: 3001
-          - path: /api/agents(/|$)(.*)
-            pathType: ImplementationSpecific
-            backend:
-              service:
-                name: agent-service
-                port:
-                  number: 8002
-          - path: /(/|$)(.*)
+          - path: /()(.*)   # everything else; $2 is the full path
             pathType: ImplementationSpecific
             backend:
               service:

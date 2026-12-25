@@ -14,7 +14,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import math
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -216,7 +215,6 @@ def get_experiment_results(db: Session, experiment_id: int, owner_id: Optional[i
     all_assignments = db.query(models.ExperimentAssignment).filter(
         models.ExperimentAssignment.experiment_id == experiment_id
     ).all()
-    assignment_id_to_variant = {a.id: a.variant for a in all_assignments}
 
     # Group events by variant
     variant_stats: Dict[str, Dict[str, Any]] = {

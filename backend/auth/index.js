@@ -3,11 +3,14 @@ import "./loadEnv.js";
 
 import express from "express";
 import cors from "cors";
-import bodyParser from "body-parser";
 import { rateLimit } from "express-rate-limit";
 import { connectDB } from "./db/index.js";
 import AuthRoute from "./routes/AuthRoute.js";
 
+if (!process.env.JWT_SECRET) {
+  console.error("JWT_SECRET is not set. Add it to backend/auth/.env (same value as backend/back2/.env).");
+  process.exit(1);
+}
 
 await connectDB();
 
@@ -35,7 +38,7 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization"],
   })
 );
-app.use(bodyParser.json());
+app.use(express.json());
 
 const authRateLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,

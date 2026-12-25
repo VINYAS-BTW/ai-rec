@@ -1,80 +1,52 @@
 #!/usr/bin/env bash
-# scripts/deploy/deploy.sh
-# Blue-green / canary deployment controller for Docker Compose.
-# Usage: ./deploy.sh <IMAGE_TAG> [blue-green|canary] [canary_percent]
+# Deploy published images with Docker Compose. Goes back to the previous tag if a service is unhealthy.
+# Usage: IMAGE_PREFIX=ghcr.io/<owner>/ ./deploy.sh <image-tag>
 set -euo pipefail
 
-IMAGE_TAG="${1:-latest}"
-STRATEGY="${2:-blue-green}"
-CANARY_PCT="${3:-10}"
-COMPOSE_FILE="docker-compose.yml"
-REPO_ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
+TAG="${1:?Usage: IMAGE_PREFIX=ghcr.io/<owner>/ $0 <image-tag>}"
+cd "$(dirname "$0")/../.."
+
+HEALTH_URLS=(
+  http://localhost:8080/
+  http://localhost:8000/health
+  http://localhost:3001/health
+  http://localhost:5173/
+)
+HEALTH_TIMEOUT="${HEALTH_TIMEOUT:-120}"
 
 log() { echo "[deploy] $(date -u +%H:%M:%S) $*"; }
 
-health_check() {
-  local svc="$1" port="$2" path="${3:-/health}"
-  local deadline=$((SECONDS + 60))
-  until curl -sf "http://localhost:${port}${path}" >/dev/null 2>&1; do
-    if [[ $SECONDS -ge $deadline ]]; then
-      log "FAIL: $svc not healthy after 60 s"
-      return 1
-    fi
-    sleep 3
-  done
-  log "OK: $svc healthy"
+start() {
+  export IMAGE_TAG="$1"
+  docker compose pull && docker compose up -d --no-build
 }
 
-cd "$REPO_ROOT"
+healthy() {
+  local url deadline=$((SECONDS + HEALTH_TIMEOUT))
+  for url in "${HEALTH_URLS[@]}"; do
+    until curl -sf "$url" >/dev/null; do
+      if ((SECONDS >= deadline)); then
+        log "FAIL: no healthy answer from $url"
+        return 1
+      fi
+      sleep 3
+    done
+    log "OK: $url"
+  done
+}
 
-if [[ "$STRATEGY" == "blue-green" ]]; then
-  log "Blue-green deploy — tag=$IMAGE_TAG"
+current="$(cat .deploy_tag 2>/dev/null || true)"
 
-  # 1. Pull new images
-  IMAGE_TAG="$IMAGE_TAG" docker compose pull || true
-
-  # 2. Bring up new stack with a temporary project name (green)
-  GREEN_PROJECT="airec-green"
-  IMAGE_TAG="$IMAGE_TAG" docker compose -p "$GREEN_PROJECT" up -d --build
-
-  # 3. Health-check green stack
-  health_check "back2-green"   8001 "/health"   || { log "Green unhealthy — aborting"; docker compose -p "$GREEN_PROJECT" down; exit 1; }
-  health_check "auth-green"    8081 "/"          || { docker compose -p "$GREEN_PROJECT" down; exit 1; }
-  health_check "webhooks-green" 3002 "/api/apps" || { docker compose -p "$GREEN_PROJECT" down; exit 1; }
-
-  # 4. Swap: stop blue (default project)
-  log "Green healthy — stopping blue stack"
-  docker compose -p airec down || true
-
-  # 5. Rename green → default
-  IMAGE_TAG="$IMAGE_TAG" docker compose up -d --build
-  docker compose -p "$GREEN_PROJECT" down || true
-
-  log "Blue-green deploy complete. Tag=$IMAGE_TAG"
-
-elif [[ "$STRATEGY" == "canary" ]]; then
-  log "Canary deploy — tag=$IMAGE_TAG pct=$CANARY_PCT%"
-
-  # Scale down 1 replica of the running back2 and replace it with the new image
-  CURRENT=$(docker compose ps --quiet back2 | head -n 1)
-  IMAGE_TAG="$IMAGE_TAG" docker compose up -d --no-deps --scale back2=2 back2
-
-  log "Canary instance started. Monitor for 60 s before promoting."
-  sleep 60
-
-  # Check health of canary
-  health_check "back2-canary" 8000 "/health" || {
-    log "Canary unhealthy — rolling back single instance"
-    docker compose up -d --no-deps --scale back2=1 back2
-    exit 1
-  }
-
-  log "Canary healthy — promoting to full rollout"
-  IMAGE_TAG="$IMAGE_TAG" docker compose up -d --no-deps back2
-  docker compose up -d --no-deps --scale back2=1 back2
-  log "Canary promoted. Tag=$IMAGE_TAG"
-
-else
-  log "Unknown strategy '$STRATEGY'. Use blue-green or canary."
-  exit 1
+log "Deploying $TAG (current: ${current:-none})"
+if start "$TAG" && healthy; then
+  if [[ -n "$current" && "$current" != "$TAG" ]]; then echo "$current" > .last_deploy_tag; fi
+  echo "$TAG" > .deploy_tag
+  log "Deployed $TAG"
+  exit 0
 fi
+
+if [[ -n "$current" && "$current" != "$TAG" ]]; then
+  log "Going back to $current"
+  start "$current" && healthy || log "FAIL: $current is not healthy either"
+fi
+exit 1

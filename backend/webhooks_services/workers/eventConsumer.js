@@ -1,10 +1,8 @@
 import "../loadEnv.js";
 import { Kafka, CompressionTypes, logLevel } from "kafkajs";
-import pkg from "pg";
 import axios from "axios";
+import { initDb, pool as db } from "../db/index.js";
 import { validateEvent } from "../kafka/schema.js";
-
-const { Pool } = pkg;
 
 // ─── Config ───────────────────────────────────────────────────────────────────
 const BROKERS = (process.env.KAFKA_BROKERS || "localhost:9092").split(",");
@@ -30,13 +28,6 @@ const STREAM_PROCESSOR_MODE = process.env.STREAM_PROCESSOR_MODE || "realtime-v2"
 const PARTITIONS_CONSUMED_CONCURRENTLY = parseInt(process.env.KAFKA_PARTITIONS_CONSUMED_CONCURRENTLY || "3", 10);
 const MAX_BATCH_MESSAGES = parseInt(process.env.KAFKA_MAX_BATCH_MESSAGES || "100", 10);
 const LAG_WARN_THRESHOLD = parseInt(process.env.KAFKA_LAG_WARN_THRESHOLD || "1000", 10);
-
-// ─── Postgres pool (reuses DATABASE_URL already used by webhooks service) ─────
-const db = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  max: 5,
-  idleTimeoutMillis: 30000,
-});
 
 // ─── Kafka client ─────────────────────────────────────────────────────────────
 const sasl =
@@ -315,7 +306,7 @@ async function maybeTriggerRetrain(client, event) {
       shouldTrigger ? 0 : feedbackCount,
       windowStartValue,
       shouldTrigger ? now : state?.last_triggered_at || null,
-      shouldTrigger ? nextCooldownUntil : nextCooldownUntil,
+      nextCooldownUntil,
       shouldTrigger ? Number(state?.trigger_count || 0) + 1 : Number(state?.trigger_count || 0),
       now,
     ],
@@ -427,7 +418,6 @@ async function sendToDLQ(rawValue, errorMessage, topic, partition, offset) {
     });
     console.warn("[consumer] Record sent to DLQ", { topic, partition, offset, error: errorMessage });
   } catch (dlqErr) {
-    
     console.error("[consumer] DLQ write failed — skipping record", { error: dlqErr.message });
   }
 }
@@ -435,7 +425,6 @@ async function sendToDLQ(rawValue, errorMessage, topic, partition, offset) {
 async function processMessage(topic, partition, message) {
   const rawValue = message.value?.toString();
   let event;
-  let shouldTriggerRetrain = false;
 
   // ── Parse ─────────────────────────────────────────────────────────────
   try {
@@ -455,15 +444,25 @@ async function processMessage(topic, partition, message) {
   }
 
   // ── Persist + rollups (transactional) ─────────────────────────────────
-  shouldTriggerRetrain = await withTransaction(async (client) => {
-    const inserted = await persistEvent(client, event);
-    if (!inserted) {
-      return false;
-    }
+  let shouldTriggerRetrain;
+  try {
+    shouldTriggerRetrain = await withTransaction(async (client) => {
+      const inserted = await persistEvent(client, event);
+      if (!inserted) {
+        return false;
+      }
 
-    await updateRollups(client, event);
-    return await maybeTriggerRetrain(client, event);
-  });
+      await updateRollups(client, event);
+      return await maybeTriggerRetrain(client, event);
+    });
+  } catch (err) {
+    // SQLSTATE class 22/23 = the data itself is unacceptable. Retrying can never succeed and
+    // would block the partition, so dead-letter it. Anything else (DB down, ...) is retried.
+    if (!/^2[23]/.test(err.code || "")) throw err;
+    console.warn("[realtime-processor] Unstorable event — DLQ", { event_id: event.event_id, error: err.message });
+    await sendToDLQ(rawValue, "Database: " + err.message, topic, partition, message.offset);
+    return { success: true, shouldTriggerRetrain: false, projectId: null };
+  }
 
   return {
     success: true,
@@ -474,6 +473,8 @@ async function processMessage(topic, partition, message) {
 
 // ─── Main consumer loop ───────────────────────────────────────────────────────
 async function run() {
+  await initDb();
+
   console.info("[realtime-processor] Kafka startup config", {
     brokers: BROKERS,
     topic: TOPIC,

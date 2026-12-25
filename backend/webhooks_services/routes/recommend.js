@@ -1,158 +1,104 @@
 import express from "express";
-import { db } from "../db/index.js";
-import { apps, usage } from "../db/schema.js";
-import { eq, sql } from "drizzle-orm";
 import axios from "axios";
+import { sql } from "drizzle-orm";
+import { z } from "zod";
+import { db } from "../db/index.js";
+import { usage } from "../db/schema.js";
 import { emitEvent } from "../kafka/producer.js";
 import { cacheGetOrSet } from "../utils/cache.js";
-import { z } from "zod";
 
 const router = express.Router();
+
+const FASTAPI_URL = (process.env.FASTAPI_URL || "http://localhost:8000").replace(/\/$/, "");
+const FASTAPI_TIMEOUT_MS = 30000;
+const WEBHOOK_TIMEOUT_MS = 10000;
+
+const id = z.union([z.string(), z.number()]).nullish();
 const recommendBodySchema = z.object({
   project_id: z.coerce.number().int().positive(),
-  item_title: z.string().trim().min(1).optional(),
-  user_id: z.union([z.string(), z.number()]).optional(),
-  session_id: z.union([z.string(), z.number()]).optional(),
-  correlation_id: z.union([z.string(), z.number()]).optional(),
+  item_title: z.string().trim().min(1).nullish(),
+  user_id: id,
+  session_id: id,
+  correlation_id: id,
 });
 
+async function fetchRecommendations({ project_id, item_title, user_id }) {
+  const params = { n: 10 };
+  if (item_title) params.item_title = item_title;
+  if (user_id != null) params.user_id = user_id;
+  const headers = process.env.BACK2_INTERNAL_KEY ? { "X-Internal-Key": process.env.BACK2_INTERNAL_KEY } : {};
+  const res = await axios.get(`${FASTAPI_URL}/project/${project_id}/recommendations`, {
+    params,
+    headers,
+    timeout: FASTAPI_TIMEOUT_MS,
+  });
+  return res.data;
+}
+
+function sendRecommendError(res, err) {
+  const status = err.response?.status;
+  const details = err.response?.data?.detail || err.message;
+  console.error("Recommend failed:", status ?? "-", details);
+
+  if (status === 404) {
+    return res.status(404).json({ error: "Project not found or not ready", details });
+  }
+  if (status === 401 || status === 403) {
+    // Our own credentials were refused: a server misconfiguration, not the caller's API key.
+    console.error("The ML backend rejected this service. BACK2_INTERNAL_KEY must match backend/back2/.env.");
+    return res.status(502).json({ error: "Recommendation service is misconfigured" });
+  }
+  return res.status(status || 502).json({ error: "Failed to get recommendations", details });
+}
+
 router.post("/", async (req, res) => {
-  const apiKey = req.headers["x-api-key"];
-  const parsedBody = recommendBodySchema.safeParse(req.body);
-  if (!parsedBody.success) {
-    return res.status(400).json({
-      error: "Invalid request body",
-      details: parsedBody.error.flatten(),
-    });
+  const parsed = recommendBodySchema.safeParse(req.body);
+  if (!parsed.success) {
+    return res.status(400).json({ error: "Invalid request body", details: parsed.error.flatten() });
   }
-  const { project_id, item_title, user_id, session_id, correlation_id } =
-    parsedBody.data;
+  const { project_id, item_title, user_id, session_id, correlation_id } = parsed.data;
+  const app = req.registeredApp;
 
-  console.log("📥 Incoming request:", { project_id, item_title, user_id });
-
-  if (!apiKey) {
-    console.log("❌ Missing API key");
-    return res.status(401).json({ error: "Missing API key" });
-  }
-
+  let data;
   try {
-    console.log("🔑 Validating API key...");
-    const rows = await db
-      .select()
-      .from(apps)
-      .where(eq(apps.api_key, apiKey))
-      .limit(1);
-    const app = rows[0] ?? null;
-    if (!app) {
-      console.log("❌ Invalid API key");
-      return res.status(403).json({ error: "Invalid API key" });
-    }
-    console.log("✅ API key valid for app:", app.app_name);
-
-    const baseUrl = process.env.FASTAPI_URL || "http://localhost:8000";
-    const fastapiUrl = `${baseUrl.replace(/\/$/, "")}/project/${project_id}/recommendations`;
-    const params = { n: 10 };
-    if (item_title) params.item_title = item_title;
-    if (user_id) params.user_id = user_id;
-
-    const headers = {};
-    if (process.env.BACK2_INTERNAL_KEY) {
-      headers["X-Internal-Key"] = process.env.BACK2_INTERNAL_KEY;
-    }
-
-    const recData = await cacheGetOrSet(
-      { project_id, item_title, user_id },
-      async () => {
-        console.log("📡 Calling FastAPI:", fastapiUrl, params);
-        const recRes = await axios.get(fastapiUrl, { params, headers });
-        return recRes.data;
-      },
+    data = await cacheGetOrSet({ project_id, item_title, user_id }, () =>
+      fetchRecommendations({ project_id, item_title, user_id }),
     );
-    console.log("✅ FastAPI response:", Object.keys(recData));
-
-    await db
-      .insert(usage)
-      .values({ app_name: app.app_name, usage_count: 1 })
-      .onConflictDoUpdate({
-        target: usage.app_name,
-        set: { usage_count: sql`${usage.usage_count} + 1` },
-      });
-
-    emitEvent({
-      event_type: "recommendation_served",
-      source_service: "webhooks-service",
-      api_route: req.originalUrl,
-      project_id: req.project?.id || req.body.project_id || null,
-      user_id: user_id || null,
-      app_name: app.app_name,
-      _raw_api_key: req.rawApiKey || apiKey || null,
-      session_id: session_id || req.headers["x-session-id"] || null,
-      correlation_id: correlation_id || req.headers["x-correlation-id"] || null,
-      recommendation_count: (
-        recData.recommendations ||
-        recData.data?.recommendations ||
-        []
-      ).length,
-      recommendations_preview: (
-        recData.recommendations ||
-        recData.data?.recommendations ||
-        []
-      )
-        .slice(0, 5)
-        .map((r) => ({
-          item_id: r.id || r.item_id || null,
-          title: r.title || null,
-          score: r.score ?? null,
-        })),
-      metadata: { request_body_keys: Object.keys(req.body) },
-    }).catch(() => {
-      /* already logged inside emitEvent */
-    });
-
-    res.json({
-      success: true,
-      app_name: app.app_name,
-      model_type: recData.model_type || recData.data?.model_type || "content",
-      recommendations:
-        recData.recommendations || recData.data?.recommendations || [],
-    });
-
-    axios
-      .post(app.webhook_url, {
-        success: true,
-        app_name: app.app_name,
-        model_type: recData.model_type || recData.data?.model_type || "content",
-        recommendations:
-          recData.recommendations || recData.data?.recommendations || [],
-      })
-      .then(() => console.log(`✅ Webhook sent to ${app.webhook_url}`))
-      .catch((err) => console.warn(`⚠️ Webhook push failed: ${err.message}`));
   } catch (err) {
-    console.error("🚨 Recommend route error:", err);
+    return sendRecommendError(res, err);
+  }
 
-    if (err.response) {
-      const status = err.response.status;
-      const errorData = err.response.data;
-      console.error("❌ FastAPI error:", status, errorData);
+  const recommendations = data.recommendations || [];
+  const payload = { success: true, app_name: app.app_name, model_type: data.model_type, recommendations };
+  res.json(payload);
 
-      if (status === 404) {
-        return res.status(404).json({
-          error: "Project not found or not ready",
-          details:
-            errorData?.detail ||
-            "The project ID you specified doesn't exist or isn't ready",
-        });
-      }
+  // Bookkeeping after the response: none of it may fail the caller's request.
+  db.insert(usage)
+    .values({ app_name: app.app_name, usage_count: 1 })
+    .onConflictDoUpdate({ target: usage.app_name, set: { usage_count: sql`${usage.usage_count} + 1` } })
+    .catch((err) => console.error("Usage update failed:", err.message));
 
-      return res.status(status).json({
-        error: "Failed to get recommendations",
-        details: errorData?.detail || err.message,
-      });
-    }
+  emitEvent({
+    event_type: "recommendation_served",
+    api_route: req.originalUrl,
+    project_id,
+    user_id,
+    app_name: app.app_name,
+    _raw_api_key: app.api_key,
+    session_id: session_id ?? req.get("x-session-id"),
+    correlation_id: correlation_id ?? req.get("x-correlation-id"),
+    recommendation_count: recommendations.length,
+    recommendations_preview: recommendations.slice(0, 5).map((r) => ({
+      item_id: r.item_id ?? null,
+      title: r.title ?? r.value ?? null,
+      score: r.score ?? null,
+    })),
+  });
 
-    res
-      .status(500)
-      .json({ error: "Failed to get recommendations", details: err.message });
+  if (app.webhook_url) {
+    axios
+      .post(app.webhook_url, payload, { timeout: WEBHOOK_TIMEOUT_MS })
+      .catch((err) => console.warn(`Webhook push to ${app.app_name} failed: ${err.message}`));
   }
 });
 

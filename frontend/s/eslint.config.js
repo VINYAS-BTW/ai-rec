@@ -33,19 +33,12 @@ export default defineConfig([
       "react/react-in-jsx-scope": "off",
       "react/jsx-uses-vars": "error",
       "react/jsx-uses-react": "off",
-      "no-unused-vars": ["error", { varsIgnorePattern: "^[A-Z_]" }],
     },
   },
   {
     files: ["**/AuthContext.jsx"],
     rules: {
       "react-refresh/only-export-components": "off",
-    },
-  },
-  {
-    files: ["**/Beams.jsx", "**/AppShell.jsx"],
-    rules: {
-      "react/no-unknown-property": "off",
     },
   },
 ]);

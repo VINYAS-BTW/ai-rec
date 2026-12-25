@@ -21,32 +21,29 @@ jobs:
         working-directory: backend/back2
         run: pip install -r requirements.txt
 
-      - name: Run Python lint
+      - name: Lint back2
         working-directory: backend/back2
         run: |
-          pip install flake8
-          flake8 . --max-line-length=130 --exclude=__pycache__,mlflow_artifacts,project_models || true
+          pip install pyflakes
+          pyflakes *.py kafka/*.py
 
       - name: Set up Node 20
         uses: actions/setup-node@v4
         with:
           node-version: "20"
 
-      - name: Install Node deps (webhooks)
-        working-directory: backend/webhooks_services
-        run: npm ci
+      - name: Install and syntax-check the Node services
+        run: |
+          for dir in backend/auth backend/webhooks_services; do
+            (cd "$dir" && npm ci && git ls-files "*.js" | xargs -n1 node --check)
+          done
 
-      - name: Lint Node
-        working-directory: backend/webhooks_services
-        run: npx eslint . --ext .js --max-warnings=50 || true
-
-      - name: Install frontend deps
+      - name: Lint and build the frontend
         working-directory: frontend/s
-        run: npm ci
-
-      - name: Build frontend
-        working-directory: frontend/s
-        run: npm run build
+        run: |
+          npm ci
+          npm run lint
+          npm run build
 
   docker-smoke:
     runs-on: ubuntu-latest
@@ -76,16 +73,7 @@ jobs:
 
       - name: Build and push images
         run: |
-          REPO=ghcr.io/${{ github.repository_owner }}
-          TAG=${{ github.sha }}
+          export IMAGE_PREFIX="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/"
+          export IMAGE_TAG="$GITHUB_SHA"
           docker compose build
-          docker tag ai-rec-mine-back2:latest      $REPO/ai-rec-back2:$TAG
-          docker tag ai-rec-mine-auth:latest       $REPO/ai-rec-auth:$TAG
-          docker tag ai-rec-mine-webhooks:latest   $REPO/ai-rec-webhooks:$TAG
-          docker tag ai-rec-mine-agent-service:latest $REPO/ai-rec-agent:$TAG
-          docker tag ai-rec-mine-frontend:latest   $REPO/ai-rec-frontend:$TAG
-          docker push $REPO/ai-rec-back2:$TAG
-          docker push $REPO/ai-rec-auth:$TAG
-          docker push $REPO/ai-rec-webhooks:$TAG
-          docker push $REPO/ai-rec-agent:$TAG
-          docker push $REPO/ai-rec-frontend:$TAG
+          docker compose push auth back2 webhooks webhooks-consumer frontend

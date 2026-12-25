@@ -71,35 +71,20 @@ def infer_domain_from_text(text: str) -> Optional[str]:
     return None
 
 
+_RANK_WORDS = r"(?:top|best|worst|highest|lowest|bottom|most|least)"
+_TOP_K_PATTERNS = (
+    re.compile(rf"\b(?:{_RANK_WORDS}|give\s+me)\s+(\d{{1,3}})\b"),  # "top 5 carriers", "give me 10 lanes"
+    re.compile(rf"\b(\d{{1,3}})\s+{_RANK_WORDS}\b"),  # "3 worst suppliers"
+)
+
+
 def infer_top_k_from_text(text: str) -> Optional[int]:
-    """
-    Infer desired top-k from natural language.
-    Examples:
-      - "top 5 carriers" -> 5
-      - "give me 10 best suppliers" -> 10
-      - "best 3 lanes" -> 3
-    """
+    """Infer the desired number of results from natural language, e.g. "worst 3 lanes" -> 3."""
     t = _normalize_ws(text).lower()
-    if not t:
-        return None
-    m = re.search(r"\btop\s+(\d{1,3})\b", t)
-    if m:
-        try:
+    for pattern in _TOP_K_PATTERNS:
+        m = pattern.search(t)
+        if m:
             return int(m.group(1))
-        except Exception:
-            return None
-    m = re.search(r"\bbest\s+(\d{1,3})\b", t)
-    if m:
-        try:
-            return int(m.group(1))
-        except Exception:
-            return None
-    m = re.search(r"\bgive\s+me\s+(\d{1,3})\b", t)
-    if m:
-        try:
-            return int(m.group(1))
-        except Exception:
-            return None
     return None
 
 
@@ -139,9 +124,6 @@ class SuperAgent:
     - Call existing agent endpoints (back2 internal function should do it)
     """
 
-    def __init__(self, *, session_store: InMemorySessionStore):
-        self.sessions = session_store
-
     def parse(
         self,
         message: str,
@@ -177,4 +159,3 @@ class SuperAgent:
             prompt="What do you want recommendations for?",
             options=opts,
         )
-

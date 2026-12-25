@@ -1,4 +1,3 @@
-
 import asyncio
 import collections
 import hashlib
@@ -85,8 +84,8 @@ EVENT_JSON_SCHEMA: Dict[str, Any] = {
 
 # Lazy-imported so aiokafka is optional (service starts without it)
 _producer = None
-_producer_lock = asyncio.Lock() if asyncio.get_event_loop().is_running() else None
-_schema_lock = asyncio.Lock() if asyncio.get_event_loop().is_running() else None
+_producer_lock = None  # created lazily, inside the running event loop
+_schema_lock = None
 _breaker = {"failures": [], "open_until": 0}
 _schema_registry = {
     "ready": not SCHEMA_REGISTRY_ENABLED,

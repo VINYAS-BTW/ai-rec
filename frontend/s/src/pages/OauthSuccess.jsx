@@ -2,22 +2,16 @@ import { useEffect } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 
+/** Landing page after Google sign-in: the auth service passes the token in the URL. */
 export default function OAuthSuccess() {
   const navigate = useNavigate();
-  const { loginSuccess } = useAuth();
+  const { login } = useAuth();
 
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search);
-    const token = params.get("token");
+    const token = new URLSearchParams(window.location.search).get("token");
+    if (token) login(token);
+    navigate(token ? "/app" : "/login?error=google_failed", { replace: true });
+  }, [navigate, login]);
 
-    if (token) {
-      localStorage.setItem("token", token);
-      loginSuccess();
-      navigate("/", { replace: true });
-    } else {
-      navigate("/login");
-    }
-  }, [navigate, loginSuccess]);
-
-  return <p>Signing you in...</p>;
+  return <p className="p-8 text-sm text-slate-600 font-third">Signing you in…</p>;
 }

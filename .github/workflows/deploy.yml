@@ -6,13 +6,8 @@ on:
   workflow_dispatch:
     inputs:
       image_tag:
-        description: "Image tag to deploy"
+        description: "Image tag to deploy: the commit SHA of a CI build on main"
         required: true
-        default: "latest"
-      strategy:
-        description: "Deployment strategy: blue-green or canary"
-        required: true
-        default: "blue-green"
 
 jobs:
   deploy:
@@ -25,7 +20,8 @@ jobs:
         id: tag
         run: |
           TAG="${{ github.event.inputs.image_tag || github.sha }}"
-          echo "tag=$TAG" >> $GITHUB_OUTPUT
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "prefix=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/" >> "$GITHUB_OUTPUT"
 
       - name: Deploy to server via SSH
         uses: appleboy/ssh-action@v1
@@ -36,12 +32,5 @@ jobs:
           script: |
             cd /opt/ai-rec-mine
             git pull origin main
-            export IMAGE_TAG=${{ steps.tag.outputs.tag }}
-            export STRATEGY=${{ github.event.inputs.strategy || 'blue-green' }}
-            bash scripts/deploy/deploy.sh $IMAGE_TAG $STRATEGY
-
-      - name: Notify on failure
-        if: failure()
-        run: |
-          echo "Deployment failed for tag ${{ steps.tag.outputs.tag }}"
-          # Add Slack/email notification here
+            export IMAGE_PREFIX=${{ steps.tag.outputs.prefix }}
+            bash scripts/deploy/deploy.sh ${{ steps.tag.outputs.tag }}

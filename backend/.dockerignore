@@ -1,0 +1,12 @@
+# Build context of back2/Dockerfile
+*
+!back2
+!agent_datasets
+**/.env
+**/.env.*
+**/__pycache__
+**/*.db
+back2/venv
+back2/user_uploads
+back2/project_models
+back2/mlflow_artifacts

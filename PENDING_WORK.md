@@ -30,19 +30,18 @@ This file tracks pending and completed work against the target SuperAgent archit
 
 ## High Priority Pending
 
+- `[ ]` Authentication and per-user ownership for `/api/apps` and `/api/apps/usage` (they currently return every API key).
 - `[ ]` Resilience controls: retry policy, circuit breaker, timeout, fallback strategy.
 - `[ ]` Persistent SuperAgent session management (replace in-memory/session-local behavior).
 - `[ ]` Unified cache strategy for frequently requested recommendation/context option endpoints.
 
 ## SuperAgent Architecture Gaps
 
-- `[x]` Formalize `IAgent` and `IMediator` contracts across service boundaries (`/v1/contracts` + typed Python contracts).
-- `[x]` Add dynamic agent registry for `resolveAgent(domain)` to remove hard-coded dispatch.
-- `[x]` Implement mediator fan-out and coordinated multi-agent response flows.
-- `[x]` Add recommendation aggregation layer for cross-agent merge/rank policies (`score_desc` + `rrf`).
-- `[x]` Define federated data hooks (`fetchData`, `getUserProfile`) with shared access controls.
-- `[x]` Add explicit feedback submission flow from UI/client through mediator.
-- `[x]` Add per-agent runtime health and latency observability hooks.
+The separate agent service (contracts, registry, mediator, federated data hooks, feedback flow) was removed: it never loaded an agent and nothing called it. Domain agents and the SuperAgent run inside the ML backend. The code is in git history before this change.
+
+- `[ ]` Coordinated multi-agent responses with merged ranking.
+- `[ ]` Feedback submission from the dashboard.
+- `[ ]` Per-agent health and latency metrics.
 
 ## Data and ML Platform
 
@@ -75,9 +74,10 @@ This file tracks pending and completed work against the target SuperAgent archit
 - `[x]` Add experimentation service (A/B assignment, variant evaluation).
 - `[x]` Extend admin dashboard with full system/model operational metrics.
 - `[x]` Add CI/CD automation for training/testing/deployment lifecycle.
-- `[x]` Add container registry and deployment controller (canary/blue-green/rollback).
-- `[x]` Add Kubernetes orchestration capabilities (autoscaling, self-healing, service discovery).
-- `[x]` Add disaster recovery controls (backup/restore, multi-region failover).
+- `[x]` Add container registry and deployment script with health checks and rollback.
+- `[ ]` Add canary or blue-green deployment.
+- `[~]` Add Kubernetes orchestration (manifests exist; the ML backend needs shared storage before it can autoscale).
+- `[~]` Add disaster recovery controls (backup and restore scripts exist; multi-region failover pending).
 
 ## Milestone View (Updated)
 
@@ -105,13 +105,9 @@ This file tracks pending and completed work against the target SuperAgent archit
 ### Milestone 4: Infrastructure Maturity
 
 - `[x]` CI/CD + deployment controller
-- `[x]` Kubernetes scaling/health automation
-- `[x]` Disaster recovery + multi-region readiness
+- `[~]` Kubernetes scaling/health automation
+- `[~]` Disaster recovery + multi-region readiness
 
-
-
-
-
-### Extras: 
+### Extras
 
 - `[x]` Give worst carrier, agent tuning

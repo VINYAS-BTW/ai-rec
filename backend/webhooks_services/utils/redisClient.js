@@ -2,29 +2,26 @@ import Redis from "ioredis";
 
 const REDIS_URL = process.env.REDIS_URL || "redis://localhost:6379";
 
-console.log("🔄 Redis connecting to:", REDIS_URL);
-
+// Redis is an optional cache: commands must fail at once while it is down, so callers can
+// carry on without it. (The ioredis defaults queue commands until Redis is back.)
 export const redis = new Redis(REDIS_URL, {
-  retryStrategy(times) {
-    const delay = Math.min(times * 50, 2000);
-    console.log(
-      `⏳ Redis reconnecting attempt ${times}... (delay: ${delay}ms)`,
-    );
-    return delay;
-  },
-  maxRetriesPerRequest: null,
-  enableReadyCheck: false,
+  enableOfflineQueue: false,
+  maxRetriesPerRequest: 1,
   connectTimeout: 10000,
+  retryStrategy: (times) => Math.min(times * 500, 30000),
 });
 
-redis.on("connect", () => {
-  console.log("✅ Redis connected");
+// Log state changes only, not every reconnect attempt.
+let available = null;
+
+redis.on("ready", () => {
+  if (available !== true) console.log("Redis connected");
+  available = true;
 });
 
 redis.on("error", (err) => {
-  console.warn("⚠️ Redis error (non-fatal):", err.message);
-});
-
-redis.on("reconnecting", () => {
-  console.log("🔄 Redis reconnecting...");
+  if (available !== false) {
+    console.warn("Redis unavailable, continuing without cache:", err.message || err.code);
+  }
+  available = false;
 });

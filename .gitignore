@@ -51,3 +51,7 @@ backend/back2/__pycache__/*
 
 DEPLOY_UBUNTU.md
 DEPLOYMENT.md
+
+# Written by scripts/deploy
+.deploy_tag
+.last_deploy_tag

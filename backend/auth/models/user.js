@@ -7,11 +7,6 @@ export async function findByEmail(email) {
   return rows[0] ?? null;
 }
 
-export async function findById(id) {
-  const rows = await db.select().from(users).where(eq(users.id, id)).limit(1);
-  return rows[0] ?? null;
-}
-
 export async function create({ name, email, password }) {
   const [row] = await db
     .insert(users)

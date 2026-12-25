@@ -1,18 +1,13 @@
 import "../loadEnv.js";
-import pkg from "pg";
-
-const { Pool } = pkg;
+import { initDb, pool } from "../db/index.js";
 
 const ROLLUP_LOOKBACK_HOURS = parseInt(process.env.WAREHOUSE_ROLLUP_LOOKBACK_HOURS || "48", 10);
-const pool = new Pool({
-  connectionString: process.env.DATABASE_URL,
-  max: 3,
-  idleTimeoutMillis: 30000,
-});
 
 async function runRollups() {
+  await initDb();
   const client = await pool.connect();
   try {
+    // Start on whole hours/days: a partial oldest bucket would overwrite its complete totals.
     await client.query("BEGIN");
 
     await client.query(
@@ -29,7 +24,8 @@ async function runRollups() {
         AVG(rating_value)::numeric(12,2) AS avg_rating,
         COALESCE(SUM(dwell_time_ms), 0)::bigint AS total_dwell_ms
       FROM webhooks.event_logs
-      WHERE occurred_at >= NOW() - ($1::text || ' hours')::interval
+      WHERE occurred_at >= date_trunc('hour', NOW() - ($1::text || ' hours')::interval)
+        AND project_id IS NOT NULL
       GROUP BY 1,2,3
       ON CONFLICT (bucket_hour, project_id, event_type) DO UPDATE SET
         total_events = EXCLUDED.total_events,
@@ -66,7 +62,7 @@ async function runRollups() {
         ) AS retrain_triggers,
         NOW()
       FROM webhooks.event_logs el
-      WHERE occurred_at >= NOW() - ($1::text || ' hours')::interval
+      WHERE occurred_at >= date_trunc('day', NOW() - ($1::text || ' hours')::interval)
         AND project_id IS NOT NULL
       GROUP BY 1,2
       ON CONFLICT (day_date, project_id) DO UPDATE SET

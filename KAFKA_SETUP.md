@@ -66,8 +66,7 @@ docker ps | grep kafka
 
 2. Check consumer logs show:
 ```
-[consumer] Consumer has joined the group
-[consumer] Subscribed to topic: rec.events.v1
+[realtime-processor] Subscribed to topic: rec.events.v1
 ```
 
 3. Verify schema registration exists:
@@ -80,7 +79,7 @@ Expected output: `[1]` (or a list with one or more versions)
 4. Trigger training:
 ```bash
 curl -X POST "http://127.0.0.1:8000/agent/v1/train-preset" \
-  -H "X-Internal-Key: dev-internal-key-for-testing" \
+  -H "X-Internal-Key: YOUR_BACK2_INTERNAL_KEY" \
   -H "Content-Type: application/x-www-form-urlencoded" \
   -d "preset=logistics_carriers&project_name=test"
 ```
@@ -111,9 +110,6 @@ docker stop schema-registry && docker rm schema-registry
 | Issue | Fix |
 |-------|-----|
 | Port 9092 in use | `docker stop kafka && docker rm kafka` |
-| Consumer won't start | Check `KAFKA_BROKERS=localhost:9092` in `.env` |
-| Events not in DB | Check backend logs for "Emitted Kafka event" |
-| DB connection error | Set `DATABASE_URL` environment variable |
 | Consumer won't start | Check `KAFKA_BROKERS=localhost:9092` in `.env` |
 | Events not in DB | Check backend logs for "Emitted Kafka event" |
 | DB connection error | Set `DATABASE_URL` environment variable |

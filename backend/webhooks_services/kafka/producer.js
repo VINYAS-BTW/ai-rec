@@ -1,7 +1,6 @@
 import { Kafka, CompressionTypes, logLevel, Partitioners } from "kafkajs";
 import crypto from "crypto";
-import { v4 as uuidv4 } from "uuid";
-import { CURRENT_SCHEMA_VERSION, normalizeSchemaVersion, validateEvent } from "./schema.js";
+import { CURRENT_SCHEMA_VERSION, normalizeProjectId, normalizeSchemaVersion, validateEvent } from "./schema.js";
 
 // ─── Config (all env-driven with safe defaults) ───────────────────────────────
 const ENABLED = process.env.EVENT_LOGGING_ENABLED !== "false";
@@ -279,7 +278,6 @@ function resolveMessageKey(payload) {
  * @returns {Promise<string|null>}  event_id on success, null on skip/failure
  */
 async function emitEvent(partial, { throwOnValidation = false } = {}) {
-  if (!ENABLED) return null;
   if (isBreakerOpen()) {
     console.warn("[kafka/producer] Circuit breaker open — dropping event", {
       event_type: partial.event_type,
@@ -292,13 +290,13 @@ async function emitEvent(partial, { throwOnValidation = false } = {}) {
   const schemaVersion = normalizeSchemaVersion(partial.schema_version) || CURRENT_SCHEMA_VERSION;
   const dwellMs = partial.dwell_time_ms ?? (partial.dwell_time_seconds != null ? Math.round(Number(partial.dwell_time_seconds) * 1000) : null);
   const event = {
-    event_id: partial.event_id || uuidv4(),
+    event_id: partial.event_id || crypto.randomUUID(),
     event_type: partial.event_type,
     schema_version: schemaVersion,
     occurred_at: partial.occurred_at || new Date().toISOString(),
     source_service: partial.source_service || "webhooks-service",
     api_route: partial.api_route || null,
-    project_id: partial.project_id || null,
+    project_id: normalizeProjectId(partial.project_id),
     user_id: partial.user_id || null,
     app_name: partial.app_name || null,
     api_key_hash: hashApiKey(partial._raw_api_key) || partial.api_key_hash || null,
@@ -312,8 +310,6 @@ async function emitEvent(partial, { throwOnValidation = false } = {}) {
     recommendations_preview: partial.recommendations_preview || null,
     metadata: partial.metadata || {},
   };
-  // Never leak the raw key downstream
-  delete event._raw_api_key;
 
   // ── 2. Schema validation ──────────────────────────────────────────────────
   const validationError = validateEvent(event);
@@ -325,6 +321,8 @@ async function emitEvent(partial, { throwOnValidation = false } = {}) {
     });
     return null;
   }
+
+  if (!ENABLED) return null;
 
   // ── 3. Produce (safe-failure) ─────────────────────────────────────────────
   if (!producerReady) {
@@ -380,4 +378,4 @@ async function emitEvent(partial, { throwOnValidation = false } = {}) {
   }
 }
 
-export { connectProducer, disconnectProducer, emitEvent, hashApiKey };
+export { connectProducer, disconnectProducer, emitEvent };

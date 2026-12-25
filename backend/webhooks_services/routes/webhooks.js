@@ -1,18 +1,13 @@
 import express from "express";
 import { and, desc, eq, gte } from "drizzle-orm";
-import { registerWebhook, triggerWebhooks, listWebhooks } from "../controllers/webhookController.js";
 import { db } from "../db/index.js";
 import { eventWindows, featureSummaries } from "../db/schema.js";
 
 const router = express.Router();
 
-router.post("/register", registerWebhook);
-router.get("/", listWebhooks);
-router.post("/trigger", triggerWebhooks);
-
 router.get("/metrics", async (req, res) => {
 	try {
-		const windowMinutes = Math.max(5, parseInt(req.query.window_minutes || "60", 10));
+		const windowMinutes = Math.max(5, parseInt(req.query.window_minutes, 10) || 60);
 		const cutoff = new Date(Date.now() - windowMinutes * 60 * 1000);
 		const subjectType = req.query.subject_type ? String(req.query.subject_type) : null;
 		const subjectId = req.query.subject_id ? String(req.query.subject_id) : null;

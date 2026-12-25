@@ -1,296 +1,183 @@
-import mlflow
-import mlflow.pyfunc
-import pandas as pd
-import numpy as np
-import pickle
 import json
-import os
-from scipy.sparse import issparse, load_npz
+import pickle
 
-# --- Import your recommender classes ---
-from Content import ContentBasedRecommender
+import mlflow.pyfunc
+import numpy as np
+import pandas as pd
+from scipy.sparse import load_npz
+
 from Collaborative import CollaborativeFilteringRecommender
-from Hybrid import HybridRecommender
+from Content import ContentBasedRecommender
 from ParameterDriven import ParameterDrivenRecommender
+
+_RESERVED_INPUTS = ("n", "user_id", "item_title")
+_BLANK_VALUES = ("", "nan", "none", "null")
+
+
+def _load_pickle(path):
+    with open(path, "rb") as f:
+        return pickle.load(f)
+
+
+def _is_blank(value) -> bool:
+    return value is None or str(value).strip().lower() in _BLANK_VALUES
+
 
 class MLflowRecommenderWrapper(mlflow.pyfunc.PythonModel):
     """
-    This is the new MLflow wrapper.
-    It loads the specific artifacts for your Content, Collaborative,
-    or Hybrid models and routes prediction requests.
+    Loads the artifacts saved during training and serves predictions for every
+    model type: content, collaborative, parameter_driven and hybrid.
+
+    Hybrid is a ParameterDrivenRecommender fitted on content joined with each
+    item's mean rating, so both types share loading and prediction code.
     """
-    
+
     def load_context(self, context):
-        """
-        This method is called by MLflow when loading the model.
-        It loads all the artifacts saved during training.
-        """
-        print("Loading context for MLflowRecommenderWrapper...")
-        
-        # 1. Load config to see what model to build
-        with open(context.artifacts["model_type_config"], 'r') as f:
+        """Called by MLflow when the model is loaded."""
+        artifacts = context.artifacts
+        with open(artifacts["model_type_config"], "r") as f:
             config = json.load(f)
         self.model_type = config["model_type"]
-        self.schemas = config["schemas"]
-        print(f"Loading model of type: {self.model_type}")
+        self.content_schema = config["schemas"].get("content", {})
 
-        # 2. Always load content data if it exists (for title lookups)
+        # Content rows are used to turn item ids into titles.
         self.content_df = pd.DataFrame()
-        # --- UPDATED LOGIC ---
-        # Get content schema if it exists in the config
-        self.content_schema = self.schemas.get("content", {}) 
-        
-        # Check if cb_data artifact exists AND we have a schema for it
-        if "cb_data" in context.artifacts and self.content_schema:
-            self.content_df = pd.read_csv(context.artifacts["cb_data"])
-            # Ensure the ID column is a string for matching
-            if 'item_id' in self.content_schema:
-                 self.content_df[self.content_schema['item_id']] = self.content_df[self.content_schema['item_id']].astype(str)
-            print("Loaded content data for title lookups.")
-        # --- END OF UPDATED LOGIC ---
-
-        # 2b. Load Parameter-Driven Model (single dataset, target + features)
-        if self.model_type == "parameter_driven":
-            print("Loading Parameter-driven model artifacts...")
-            self.model = ParameterDrivenRecommender()
-            self.model.df = pd.read_csv(context.artifacts["pd_data"])
-            self.model.schema_map = self.content_schema
-            self.model.target_col = self.content_schema.get("target_column")
-            self.model.feature_cols = [c for c in self.content_schema.get("feature_cols", []) if c and c in self.model.df.columns]
-            for col in self.model.feature_cols:
-                if col not in self.model.df.columns:
-                    continue
-                if pd.api.types.is_numeric_dtype(self.model.df[col]):
-                    self.model._numeric_cols.append(col)
-                else:
-                    self.model._categorical_cols.append(col)
-            num_df = self.model.df[self.model._numeric_cols].copy() if self.model._numeric_cols else pd.DataFrame()
-            for c in self.model._numeric_cols:
-                num_df[c] = pd.to_numeric(num_df[c], errors="coerce").fillna(0)
-            self.model._numeric_means = num_df.mean().to_dict() if not num_df.empty else {}
-            with open(context.artifacts["pd_transformer"], "rb") as f:
-                self.model.column_transformer = pickle.load(f)
-            _path = context.artifacts["pd_feature_matrix"]
-            self.model.feature_matrix_ = load_npz(_path) if _path.endswith(".npz") else np.load(_path)
-            print("✅ Model loading complete.")
-            return
-
-        # 3. Load Content-Based Model components (content-only; hybrid uses ParameterDriven)
-        if self.model_type == "content":
-            print("Loading Content model artifacts...")
-            self.content_model = ContentBasedRecommender()
-            self.content_model.df = self.content_df
-            with open(context.artifacts["cb_cosine_sim"], 'rb') as f:
-                self.content_model.cosine_sim = pickle.load(f)
-            with open(context.artifacts["cb_indices"], 'rb') as f:
-                self.content_model.indices = pickle.load(f)
-            self.content_model.schema_map = self.content_schema
-
-        # 4. Load Hybrid: ParameterDriven on joined (content + ratings) data only
-        if self.model_type == "hybrid":
-            print("Loading Hybrid (joined content+ratings, ParameterDriven) artifacts...")
-            self.model = ParameterDrivenRecommender()
-            self.model.df = pd.read_csv(context.artifacts["pd_data"])
-            # Schema: content schema + feature_cols including mean_rating
-            base_feature_cols = self.content_schema.get("feature_cols") or [c for c in self.model.df.columns if c != self.content_schema.get("target_column") and c != self.content_schema.get("item_id")]
-            hybrid_feature_cols = [c for c in base_feature_cols if c in self.model.df.columns]
-            if "mean_rating" in self.model.df.columns and "mean_rating" not in hybrid_feature_cols:
-                hybrid_feature_cols.append("mean_rating")
-            self.model.schema_map = {**self.content_schema, "feature_cols": hybrid_feature_cols, "target_column": self.content_schema.get("target_column") or self.content_schema.get("item_title") or self.content_schema.get("item_id")}
-            self.model.target_col = self.model.schema_map["target_column"]
-            self.model.feature_cols = [c for c in hybrid_feature_cols if c in self.model.df.columns]
-            for col in self.model.feature_cols:
-                if col not in self.model.df.columns:
-                    continue
-                if pd.api.types.is_numeric_dtype(self.model.df[col]):
-                    self.model._numeric_cols.append(col)
-                else:
-                    self.model._categorical_cols.append(col)
-            num_df = self.model.df[self.model._numeric_cols].copy() if self.model._numeric_cols else pd.DataFrame()
-            for c in self.model._numeric_cols:
-                if c in num_df.columns:
-                    num_df[c] = pd.to_numeric(num_df[c], errors="coerce").fillna(0)
-            self.model._numeric_means = num_df.mean().to_dict() if not num_df.empty else {}
-            with open(context.artifacts["pd_transformer"], "rb") as f:
-                self.model.column_transformer = pickle.load(f)
-            _path = context.artifacts["pd_feature_matrix"]
-            self.model.feature_matrix_ = load_npz(_path) if _path.endswith(".npz") else np.load(_path)
-            print("✅ Model loading complete.")
-            return
-
-        # 5. Load Collaborative Filtering Model components (for collaborative-only)
-        if self.model_type == "collaborative":
-            print("Loading Collaborative model artifacts...")
-            self.collab_model = CollaborativeFilteringRecommender()
-            self.collab_model.user_features = np.load(context.artifacts["cf_user_features"])
-            self.collab_model.item_features = np.load(context.artifacts["cf_item_features"])
-            with open(context.artifacts["cf_user_means"], 'rb') as f:
-                self.collab_model.user_means = pickle.load(f)
-            with open(context.artifacts["cf_item_ids"], 'rb') as f:
-                self.collab_model.item_ids = pickle.load(f)
-            with open(context.artifacts["cf_user_ids"], 'rb') as f:
-                self.collab_model.user_ids = pickle.load(f)
-            with open(context.artifacts["cf_pivot"], 'rb') as f:
-                self.collab_model.original_ratings_pivot = pickle.load(f)
-            self.model = self.collab_model
-
-        print("✅ Model loading complete.")
-
-    def _format_recs(self, raw_ids: list) -> list:
-        """Turn a list of item IDs into a list of dicts with normalized keys: item_id, title (for consistent API output)."""
-        if not raw_ids:
-            return []
-        if self.content_df.empty or not self.content_schema:
-            print("Warning: Content data or schema not found. Falling back to IDs.")
-            return [{"item_id": str(i), "title": str(i)} for i in raw_ids]
-        try:
+        if "cb_data" in artifacts and self.content_schema:
+            self.content_df = pd.read_csv(artifacts["cb_data"])
             id_col = self.content_schema.get("item_id")
-            title_col = self.content_schema.get("item_title") or id_col
-            if not id_col or id_col not in self.content_df.columns:
-                return [{"item_id": str(i), "title": str(i)} for i in raw_ids]
-            raw_ids_str = [str(rid) for rid in raw_ids]
-            results_df = self.content_df[self.content_df[id_col].astype(str).isin(raw_ids_str)]
-            out = []
-            seen = set()
-            for iid in raw_ids_str:
-                if iid in seen:
-                    continue
-                match = results_df[results_df[id_col].astype(str) == iid]
-                if not match.empty:
-                    row = match.iloc[0]
-                    title_val = str(row[title_col]) if title_col in results_df.columns else iid
-                    out.append({"item_id": iid, "title": title_val})
-                    seen.add(iid)
-                else:
-                    out.append({"item_id": iid, "title": iid})
-                    seen.add(iid)
-            return out
-        except Exception as e:
-            print(f"Error formatting recommendations: {e}. Falling back to IDs.")
-            return [{"item_id": str(i), "title": str(i)} for i in raw_ids]
+            if id_col:
+                self.content_df[id_col] = self.content_df[id_col].astype(str)
 
+        if self.model_type in ("parameter_driven", "hybrid"):
+            self.model = self._load_parameter_driven(artifacts)
+        elif self.model_type == "content":
+            self.model = self._load_content(artifacts)
+        elif self.model_type == "collaborative":
+            self.model = self._load_collaborative(artifacts)
+        else:
+            raise ValueError(f"Unknown model type: {self.model_type!r}")
+
+    def _load_parameter_driven(self, artifacts) -> ParameterDrivenRecommender:
+        schema = self.content_schema
+        model = ParameterDrivenRecommender()
+        model.df = pd.read_csv(artifacts["pd_data"])
+        model.target_col = schema.get("target_column")
+        if self.model_type == "hybrid":
+            model.target_col = model.target_col or schema.get("item_title") or schema.get("item_id")
+        model.column_transformer = _load_pickle(artifacts["pd_transformer"])
+
+        # Take the column split from the fitted transformer: re-inferring dtypes from the
+        # CSV can disagree with training (e.g. "001" is read back as a number).
+        fitted = {name: list(cols) for name, _, cols in model.column_transformer.transformers_}
+        model._numeric_cols = fitted.get("num", [])
+        model._categorical_cols = fitted.get("cat", [])
+        model.feature_cols = model._numeric_cols + model._categorical_cols
+        for col in model._numeric_cols:
+            values = pd.to_numeric(model.df[col], errors="coerce").fillna(0)
+            model._numeric_means[col] = float(values.mean())
+
+        matrix_path = artifacts["pd_feature_matrix"]
+        model.feature_matrix_ = load_npz(matrix_path) if matrix_path.endswith(".npz") else np.load(matrix_path)
+        return model
+
+    def _load_content(self, artifacts) -> ContentBasedRecommender:
+        model = ContentBasedRecommender()
+        model.df = self.content_df
+        model.schema_map = self.content_schema
+        model.cosine_sim = _load_pickle(artifacts["cb_cosine_sim"])
+        model.indices = _load_pickle(artifacts["cb_indices"])
+        return model
+
+    def _load_collaborative(self, artifacts) -> CollaborativeFilteringRecommender:
+        model = CollaborativeFilteringRecommender()
+        model.user_features = np.load(artifacts["cf_user_features"])
+        model.item_features = np.load(artifacts["cf_item_features"])
+        model.user_means = _load_pickle(artifacts["cf_user_means"])
+        model.item_ids = _load_pickle(artifacts["cf_item_ids"])
+        model.user_ids = _load_pickle(artifacts["cf_user_ids"])
+        model.original_ratings_pivot = _load_pickle(artifacts["cf_pivot"])
+        return model
+
+    def _format_recs(self, item_ids: list) -> list:
+        """Turn item ids into [{"item_id", "title"}], falling back to the id when no title is known."""
+        ids = list(dict.fromkeys(str(i) for i in item_ids))
+        id_col = self.content_schema.get("item_id")
+        title_col = self.content_schema.get("item_title") or id_col
+        titles = {}
+        if id_col in self.content_df.columns and title_col in self.content_df.columns:
+            rows = self.content_df[self.content_df[id_col].isin(ids)].drop_duplicates(id_col)
+            titles = dict(zip(rows[id_col], rows[title_col].astype(str)))
+        return [{"item_id": i, "title": titles.get(i, i)} for i in ids]
+
+    def _build_feature_context(self, row, item_title) -> dict:
+        """Feature filters from the request, or the seed item's own features for "similar to" requests."""
+        if item_title:
+            targets = self.model.df[self.model.target_col].astype(str).str.strip()
+            match = self.model.df[targets == str(item_title).strip()]
+            if not match.empty:
+                seed = match.iloc[0]
+                return {c: str(seed[c]).strip() for c in self.model.feature_cols if not _is_blank(seed[c])}
+        return {k: v for k, v in row.items() if k not in _RESERVED_INPUTS and pd.notna(v) and str(v).strip()}
+
+    def _recommend_targets(self, row, item_title, n: int):
+        """Ranked target values for parameter_driven/hybrid, without the seed item."""
+        feature_context = self._build_feature_context(row, item_title)
+        seed = str(item_title).strip().lower() if item_title else None
+        recs = [
+            {"value": str(r["value"]).strip(), "score": float(r["score"])}
+            for r in self.model.recommend(feature_context, n=n + 1)
+        ]
+        return feature_context, [r for r in recs if r["value"].lower() != seed][:n]
+
+    def _target_values_to_item_ids(self, values: list) -> list:
+        id_col = self.content_schema.get("item_id")
+        target_col = self.model.target_col
+        if id_col not in self.content_df.columns or target_col not in self.content_df.columns:
+            return values
+        targets = self.content_df[target_col].astype(str).str.strip()
+        first_rows = self.content_df.assign(_target=targets).drop_duplicates("_target")
+        id_by_target = dict(zip(first_rows["_target"], first_rows[id_col]))
+        return [id_by_target.get(v, v) for v in values]
+
+    def _predict_row(self, row) -> dict:
+        user_id = row.get("user_id")
+        item_title = row.get("item_title")
+        n = int(row.get("n", 10))
+        feature_context = None
+
+        if self.model_type == "content":
+            if not item_title:
+                raise ValueError("item_title is required for content model.")
+            recommendations = self._format_recs(self.model.recommend(item_title, n))
+        elif self.model_type == "collaborative":
+            if not user_id:
+                raise ValueError("user_id is required for collaborative model.")
+            recommendations = self._format_recs(self.model.recommend(str(user_id), n))
+        else:
+            feature_context, recommendations = self._recommend_targets(row, item_title, n)
+            if self.model_type == "hybrid":
+                values = [r["value"] for r in recommendations]
+                recommendations = self._format_recs(self._target_values_to_item_ids(values))
+
+        return {
+            "input_item_title": str(item_title).strip() if item_title else None,
+            "input_user_id": user_id if self.model_type == "collaborative" else None,
+            "input_context": feature_context,
+            "model_type": self.model_type,
+            "recommendations": recommendations,
+            "error": None,
+        }
 
     def predict(self, context, model_input: pd.DataFrame):
-        """
-        This is the main prediction entry point for MLflow.
-        """
+        """Main MLflow entry point: one JSON string per input row."""
         results = []
         for _, row in model_input.iterrows():
             try:
-                user_id = row.get('user_id')
-                item_title = row.get('item_title')
-                n = int(row.get('n', 10))
-                rec_context = None
-
-                if self.model_type == "parameter_driven":
-                    rec_context = {k: v for k, v in row.items() if k not in ("n", "user_id", "item_title") and pd.notna(v) and str(v).strip()}
-                    # If item_title provided: "recommend similar to this item" — use that row's features as context
-                    if item_title and self.model.df is not None and not self.model.df.empty:
-                        target_col = getattr(self.model, "target_col", None) or (self.model.schema_map or {}).get("target_column")
-                        feature_cols = getattr(self.model, "feature_cols", []) or []
-                        if target_col and target_col in self.model.df.columns and feature_cols:
-                            match = self.model.df[self.model.df[target_col].astype(str).str.strip() == str(item_title).strip()]
-                            if not match.empty:
-                                rec_context = {}
-                                for fc in feature_cols:
-                                    if fc in match.columns:
-                                        val = match.iloc[0][fc]
-                                        if pd.notna(val) and str(val).strip():
-                                            rec_context[fc] = str(val).strip()
-                    raw_recs = self.model.recommend(rec_context, n=n + 10)
-                    recommendations = [
-                        {"value": str(r["value"]).strip(), "score": float(r["score"])}
-                        for r in (raw_recs or [])
-                        if r.get("value") is not None and str(r["value"]).strip() and str(r["value"]).strip().lower() not in ("nan", "none", "null")
-                    ]
-                    # Exclude the seed item when user asked "similar to this item"
-                    if item_title:
-                        seed = str(item_title).strip().lower()
-                        recommendations = [r for r in recommendations if str(r.get("value", "")).strip().lower() != seed][:n]
-                    if not recommendations:
-                        raw_recs = self.model.recommend({}, n=n)
-                        recommendations = [
-                            {"value": str(r["value"]).strip(), "score": float(r["score"])}
-                            for r in (raw_recs or [])
-                            if r.get("value") and str(r["value"]).strip().lower() not in ("nan", "none", "null")
-                        ][:n]
-                    results.append({
-                        "input_context": rec_context,
-                        "input_user_id": None,
-                        "input_item_title": str(item_title).strip() if item_title else None,
-                        "model_type": self.model_type,
-                        "recommendations": recommendations[:n],
-                        "error": None
-                    })
-                    continue
-
-                raw_ids = []
-                if self.model_type == "content":
-                    if not item_title: raise ValueError("item_title is required for content model.")
-                    raw_ids = self.model.recommend(item_title, n)
-                elif self.model_type == "collaborative":
-                    if not user_id: raise ValueError("user_id is required for collaborative model.")
-                    raw_ids = self.model.recommend(str(user_id), n)
-                elif self.model_type == "hybrid":
-                    rec_context = {k: v for k, v in row.items() if k not in ("n", "user_id", "item_title") and pd.notna(v) and str(v).strip()}
-                    # If item_title provided: "recommend similar to this item" — use that row's features as context
-                    if item_title and self.model.df is not None and not self.model.df.empty:
-                        target_col = getattr(self.model, "target_col", None)
-                        feature_cols = getattr(self.model, "feature_cols", []) or []
-                        if target_col and target_col in self.model.df.columns and feature_cols:
-                            match = self.model.df[self.model.df[target_col].astype(str).str.strip() == str(item_title).strip()]
-                            if not match.empty:
-                                rec_context = {}
-                                for fc in feature_cols:
-                                    if fc in match.columns:
-                                        val = match.iloc[0][fc]
-                                        if pd.notna(val) and str(val).strip():
-                                            rec_context[fc] = str(val).strip()
-                    req_n = (n + 10) if item_title else n
-                    raw_recs = self.model.recommend(rec_context, n=req_n)
-                    # Map target values to item_id for formatting (hybrid returns same shape as content/collab)
-                    id_col = self.content_schema.get("item_id")
-                    target_col = self.model.target_col
-                    raw_ids = []
-                    if id_col and target_col and not self.content_df.empty and id_col in self.content_df.columns and target_col in self.content_df.columns:
-                        for r in (raw_recs or []):
-                            val = r.get("value") if isinstance(r, dict) else r
-                            if val is None: continue
-                            match = self.content_df[self.content_df[target_col].astype(str).str.strip() == str(val).strip()]
-                            if not match.empty:
-                                raw_ids.append(str(match[id_col].iloc[0]))
-                            else:
-                                raw_ids.append(str(val))
-                    else:
-                        raw_ids = [str(r.get("value", r)) for r in (raw_recs or []) if r]
-                    # Exclude seed item when user asked "similar to this item"
-                    if item_title and id_col and target_col and not self.content_df.empty:
-                        seed_match = self.content_df[self.content_df[target_col].astype(str).str.strip() == str(item_title).strip()]
-                        if not seed_match.empty:
-                            seed_id = str(seed_match[id_col].iloc[0])
-                            raw_ids = [i for i in raw_ids if i != seed_id][:n]
-                    else:
-                        raw_ids = raw_ids[:n]
-
-                # Format IDs into final JSON
-                recommendations = self._format_recs(raw_ids)
-
-                results.append({
-                    "input_item_title": str(item_title).strip() if item_title and self.model_type in ("content", "hybrid") else (item_title if self.model_type == "content" else None),
-                    "input_user_id": user_id if self.model_type == "collaborative" else None,
-                    "input_context": rec_context if self.model_type == "hybrid" else None,
-                    "model_type": self.model_type,
-                    "recommendations": recommendations,
-                    "error": None
-                })
+                results.append(self._predict_row(row))
             except Exception as e:
                 results.append({
-                    "input_item_title": row.get('item_title'),
-                    "input_user_id": row.get('user_id'),
-                    "input_context": None,
                     "model_type": self.model_type,
                     "recommendations": None,
-                    "error": str(e)
+                    "error": str(e),
                 })
-
         return pd.Series([json.dumps(r) for r in results])

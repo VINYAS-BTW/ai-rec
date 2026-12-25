@@ -15,7 +15,6 @@ data:
   WEBHOOK_SERVICE_URL: "http://webhooks:3001"
   FASTAPI_URL: "http://back2:8000"
   BACK2_RETRAIN_URL: "http://back2:8000"
-  BACK2_URL: "http://back2:8000"
 ---
 apiVersion: v1
 kind: Secret
@@ -28,6 +27,19 @@ stringData:
   BACK2_INTERNAL_KEY: "dev-internal-key"      # override in production
 ---
 # ── back2 (ML Backend) ───────────────────────────────────────────────────────
+# Uploads and trained models live on disk, so this runs as one replica on one volume.
+# To scale out, first move them to shared storage (ReadWriteMany or object storage).
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: back2-data
+  namespace: airec
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 20Gi
+---
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,7 +48,9 @@ metadata:
   labels:
     app: back2
 spec:
-  replicas: 2
+  replicas: 1
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: back2
@@ -74,6 +88,20 @@ spec:
             limits:
               cpu: 2000m
               memory: 4Gi
+          volumeMounts:
+            - name: data
+              mountPath: /app/user_uploads
+              subPath: user_uploads
+            - name: data
+              mountPath: /app/project_models
+              subPath: project_models
+            - name: data
+              mountPath: /app/mlflow_artifacts
+              subPath: mlflow_artifacts
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: back2-data
 ---
 apiVersion: v1
 kind: Service
@@ -86,32 +114,6 @@ spec:
   ports:
     - port: 8000
       targetPort: 8000
----
-apiVersion: autoscaling/v2
-kind: HorizontalPodAutoscaler
-metadata:
-  name: back2-hpa
-  namespace: airec
-spec:
-  scaleTargetRef:
-    apiVersion: apps/v1
-    kind: Deployment
-    name: back2
-  minReplicas: 2
-  maxReplicas: 8
-  metrics:
-    - type: Resource
-      resource:
-        name: cpu
-        target:
-          type: Utilization
-          averageUtilization: 70
-    - type: Resource
-      resource:
-        name: memory
-        target:
-          type: Utilization
-          averageUtilization: 80
 ---
 # ── Auth Service ─────────────────────────────────────────────────────────────
 apiVersion: apps/v1
@@ -197,6 +199,12 @@ spec:
           env:
             - name: PORT
               value: "3001"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 3001
+            initialDelaySeconds: 5
+            periodSeconds: 5
           resources:
             requests:
               cpu: 100m
@@ -217,27 +225,26 @@ spec:
     - port: 3001
       targetPort: 3001
 ---
-# ── Agent Service ─────────────────────────────────────────────────────────────
+# ── Webhooks consumer (Kafka → PostgreSQL) ───────────────────────────────────
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: agent-service
+  name: webhooks-consumer
   namespace: airec
 spec:
   replicas: 1
   selector:
     matchLabels:
-      app: agent-service
+      app: webhooks-consumer
   template:
     metadata:
       labels:
-        app: agent-service
+        app: webhooks-consumer
     spec:
       containers:
-        - name: agent-service
-          image: ghcr.io/OWNER/ai-rec-agent:latest
-          ports:
-            - containerPort: 8002
+        - name: webhooks-consumer
+          image: ghcr.io/OWNER/ai-rec-webhooks:latest
+          command: ["npm", "run", "start:realtime-processor"]
           envFrom:
             - configMapRef:
                 name: airec-config
@@ -250,18 +257,6 @@ spec:
             limits:
               cpu: 500m
               memory: 512Mi
----
-apiVersion: v1
-kind: Service
-metadata:
-  name: agent-service
-  namespace: airec
-spec:
-  selector:
-    app: agent-service
-  ports:
-    - port: 8002
-      targetPort: 8002
 ---
 # ── Frontend ─────────────────────────────────────────────────────────────────
 apiVersion: apps/v1

@@ -76,7 +76,6 @@ class ProjectVectorStore:
 
     def __init__(self, index_dir: str) -> None:
         self.index_dir = index_dir
-        os.makedirs(index_dir, exist_ok=True)
         self._items_index: Any = None
         self._items_ids: List[str] = []
         self._users_index: Any = None
@@ -113,6 +112,7 @@ class ProjectVectorStore:
             index = faiss.IndexFlatIP(dim)
             index.add(vectors)
             id_list = [str(i) for i in ids]
+            os.makedirs(self.index_dir, exist_ok=True)
             faiss.write_index(index, self._index_path(kind))
             with open(self._meta_path(kind), "wb") as fh:
                 pickle.dump(id_list, fh)
@@ -215,7 +215,7 @@ class ProjectVectorStore:
             vec = np.zeros(index.d, dtype="float32")
             index.reconstruct(idx, vec)
             return vec
-        except (ValueError, Exception):
+        except Exception:
             return None
 
     # ------------------------------------------------------------------

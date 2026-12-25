@@ -1,196 +1,121 @@
-# AiREC Platform
+# AiREC
 
-AiREC is a multi-service recommendation platform.
+AiREC is a multi-service recommendation platform. Upload CSV data, train a recommendation model, and serve it to your own applications through an API.
 
-## What it does
-
-- User auth (signup/login/JWT)
-- Model training and recommendation serving
-- Webhook and API-key integration for external apps
-- Kafka event pipeline
-- Redis caching in recommendation proxy
-- Agent service for orchestration workflows
-
-## System components
+## Services
 
 | Service | Port | Responsibility |
 |---|---:|---|
-| Frontend (`frontend/s`) | 5173 | Dashboard UI |
-| Auth (`backend/auth`) | 8080 | Signup, login, JWT, OAuth callbacks |
-| ML Backend (`backend/back2`) | 8000 | Project lifecycle, training, inference |
-| Webhooks (`backend/webhooks_services`) | 3001 | API-key apps, recommend proxy, usage tracking |
-| Webhooks Consumer | n/a | Kafka consumer and stream persistence |
-| Agent Service (`backend/agent_service`) | 8002 | Optional agent APIs |
-| PostgreSQL | 5432 | Main database |
+| Frontend (`frontend/s`) | 5173 | Dashboard (React, Vite) |
+| Auth (`backend/auth`) | 8080 | Sign-up, login, Google sign-in, JWT |
+| ML backend (`backend/back2`) | 8000 | Projects, training, recommendations, domain agents, experiments |
+| Webhooks (`backend/webhooks_services`) | 3001 | App registration, API keys, public recommend API, feedback events |
+| Webhooks consumer | n/a | Stores Kafka events, updates summaries, triggers retraining |
+| PostgreSQL | 5432 | Main database (one schema per service) |
 | Kafka | 9092 | Event stream |
-| Redis | 6379 | Cache |
+| Redis | 6379 | Cache for the recommend API |
 
-## Repository structure (expanded)
+Kafka and Redis are optional in development: without them there is no event history or cache, but recommendations still work.
 
-```text
-ai-rec/
-├── backend/
-│   ├── auth/
-│   │   ├── controllers/          # Auth handlers (signup/login/OAuth callback)
-│   │   ├── db/                   # DB connection + schema bootstrap
-│   │   ├── middlewares/          # Auth request validation middleware
-│   │   ├── models/               # User model/data-access logic
-│   │   ├── routes/               # /auth routes
-│   │   ├── index.js              # Auth service entry point
-│   │   └── package.json
-│   │
-│   ├── back2/
-│   │   ├── saas_api.py           # Main FastAPI app
-│   │   ├── dynamic_recommender.py# Unified model wrapper
-│   │   ├── Content.py            # Content-based logic
-│   │   ├── Collaborative.py      # Collaborative filtering logic
-│   │   ├── Hybrid.py             # Hybrid recommendation logic
-│   │   ├── models.py             # SQLAlchemy models
-│   │   ├── requirements.txt
-│   │   ├── user_uploads/         # Uploaded datasets
-│   │   └── project_models/       # Trained model artifacts
-│   │
-│   ├── webhooks_services/
-│   │   ├── controllers/          # apps/webhooks handlers
-│   │   ├── routes/               # apps/recommend/webhooks/events routes
-│   │   ├── workers/              # Kafka consumer realtime processor
-│   │   ├── kafka/                # Kafka producer integration
-│   │   ├── db/                   # Drizzle schema + db client
-│   │   ├── utils/                # cache + shared helpers
-│   │   ├── server.js             # Webhooks service entry point
-│   │   └── package.json
-│   │
-│   └── agent_service/
-│       ├── main.py               # Agent service entry point
-│       └── requirements.txt
-│
-├── frontend/s/
-│   ├── src/
-│   │   ├── pages/                # Login, Signup, Dashboard, SuperAgent, Domain pages
-│   │   ├── components/           # Shared UI blocks
-│   │   ├── api.js                # Frontend API client wiring
-│   │   └── App.jsx
-│   ├── Dockerfile
-│   └── package.json
-│
-├── external_client/
-│   ├── MovieRec/                 # External demo app (API-key usage)
-│   └── MusicRec/                 # External demo app (API-key usage)
-│
-├── scripts/
-│   ├── init-neon-schemas.mjs     # One-time schema bootstrap
-│   └── test-db-connection.mjs    # DB connectivity check
-│
-├── ARCHITECTURE.md               # Full architecture document
-├── KAFKA_SETUP.md                # Kafka setup and run notes
-├── TEAM_SETUP.md                 # Team onboarding setup
-├── PENDING_WORK.md               # Delivery status tracker
-├── docker-compose.yml            # Local multi-service orchestration
-└── README.md
-```
-
-## Runtime flow (simple)
-
-1. User logs in from frontend to auth service.
-2. Frontend calls ML backend with JWT.
-3. User creates project and trains model.
-4. External app registers in webhooks and gets API key.
-5. External app calls `/api/recommend`.
-6. Webhooks validates key, checks cache, calls ML backend, returns results.
-7. Events are emitted to Kafka and consumed by the webhooks consumer.
-
-## Main APIs
-
-### Auth
-
-- `POST /auth/signup`
-- `POST /auth/login`
-- `GET /auth/google`
-- `GET /auth/google/callback`
-
-### ML backend
-
-- `POST /create-project/`
-- `GET /projects/`
-- `GET /project/{id}/status`
-- `GET /project/{id}/recommendations`
-
-### Webhooks
-
-- `POST /api/apps/register`
-- `GET /api/apps`
-- `GET /api/apps/usage`
-- `POST /api/recommend`
-- `POST /api/webhooks/register`
-- `POST /api/webhooks/trigger`
-- `GET /api/webhooks/metrics`
-
-## Security and reliability
-
-- bcrypt password hashing
-- JWT auth
-- API-key validation
-- Zod request validation
-- Route-level rate limiting
-- Redis caching
-- CORS allowlist
-
-## Local run
+## Run everything with Docker
 
 ```bash
 docker compose up --build
 ```
 
-Default endpoints:
+Open `http://localhost:5173`. For Google sign-in, set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET` in a `.env` file next to `docker-compose.yml`.
 
-- Frontend: `http://localhost:5173`
-- Auth: `http://localhost:8080`
-- ML backend: `http://localhost:8000`
-- Webhooks: `http://localhost:3001`
-- Agent service: `http://localhost:8002`
+## Run the services by hand
 
-## Environment files
+Needs Node 20 or later, Python 3.11 and a PostgreSQL database. Each service creates its own schema and tables when it starts.
 
-### `backend/auth/.env`
+1. Copy `.env.example` to `.env` in `backend/auth`, `backend/back2` and `backend/webhooks_services`, and fill in the values. `JWT_SECRET` must match between auth and back2; `BACK2_INTERNAL_KEY` must match between back2 and webhooks.
+2. Start each service in its own terminal:
 
-```env
-PORT=8080
-DATABASE_URL=postgresql://user:pass@host:5432/dbname
-JWT_SECRET=replace-with-secure-value
+```bash
+# Auth
+cd backend/auth && npm install && npm start
+
+# ML backend
+cd backend/back2
+python -m venv venv
+source venv/bin/activate        # Windows: venv\Scripts\activate
+pip install -r requirements.txt
+uvicorn saas_api:app --port 8000
+
+# Webhooks
+cd backend/webhooks_services && npm install && npm start
+
+# Frontend
+cd frontend/s && npm install && npm run dev
 ```
 
-### `backend/back2/.env`
+Optional workers, from `backend/webhooks_services`:
 
-```env
-DATABASE_URL=postgresql://user:pass@host:5432/dbname
-MLFLOW_TRACKING_URI=postgresql://user:pass@host:5432/dbname
-JWT_SECRET=replace-with-secure-value
-BACK2_INTERNAL_KEY=shared-internal-key
-KAFKA_BROKERS=localhost:9092
-EVENT_LOGGING_ENABLED=true
+- `npm run start:realtime-processor`: the Kafka consumer (see `KAFKA_SETUP.md`)
+- `npm run start:warehouse-rollup`: hourly and daily analytics tables; runs once, so schedule it
+
+To check a service's database settings, run `node ../../scripts/test-db-connection.mjs` from its folder.
+
+## Use the recommend API
+
+Register an application on the Webhooks page to get an API key, then:
+
+```bash
+curl -X POST http://localhost:3001/api/recommend \
+  -H "x-api-key: YOUR_API_KEY" -H "Content-Type: application/json" \
+  -d '{"project_id": 12, "item_title": "The Matrix"}'
 ```
 
-### `backend/webhooks_services/.env`
+| Model type | Trained from | Send |
+|---|---|---|
+| Parameter-driven | One file with a target column | `item_title` |
+| Content | Items file | `item_title` |
+| Collaborative | Ratings file | `user_id` |
+| Hybrid | Items and ratings files | `item_title` |
 
-```env
-PORT=3001
-DATABASE_URL=postgresql://user:pass@host:5432/dbname
-REDIS_URL=redis://localhost:6379
-BACK2_INTERNAL_KEY=shared-internal-key
-KAFKA_BROKERS=localhost:9092
-EVENT_LOGGING_ENABLED=true
+## Main endpoints
+
+**Auth:** `POST /auth/signup`, `POST /auth/login`, `GET /auth/google`
+
+**ML backend** (full list at `http://localhost:8000/docs`): `POST /create-project/`, `GET /projects/`, `GET /project/{id}/status`, `GET /project/{id}/recommendations`, `POST /project/{id}/retrain`
+
+**Webhooks:** `POST /api/apps/register`, `GET /api/apps`, `GET /api/apps/usage`, `POST /api/recommend`, `POST /api/events/{click|rating|skip|dwell}`, `GET /api/webhooks/metrics`
+
+## Repository layout
+
+```text
+backend/
+  auth/                 Express service
+  back2/                FastAPI service
+    saas_api.py           routes and training pipeline
+    dynamic_recommender.py  MLflow wrapper that loads and serves every model type
+    ParameterDriven.py, Content.py, Collaborative.py   the models
+    superagent.py         chat message parsing
+    experiment_service.py A/B experiments
+  webhooks_services/    Express service, plus workers/ for the consumer and rollups
+  agent_datasets/       sample logistics and supply chain CSVs
+frontend/s/src/
+  pages/, components/, hooks/, context/
+  api.js                every request to the three services
+k8s/                    Kubernetes manifests
+scripts/deploy/         deploy.sh, rollback.sh
+scripts/dr/             backup.sh, restore.sh
 ```
 
-### optional `frontend/s/.env`
+## Deploy
 
-```env
-VITE_AUTH_API_URL=http://localhost:8080
-VITE_ML_API_URL=http://localhost:8000
-VITE_WEBHOOK_API_URL=http://localhost:3001
+CI publishes images to GHCR for each push to `main`, tagged with the commit SHA. On the server:
+
+```bash
+IMAGE_PREFIX=ghcr.io/<owner>/ scripts/deploy/deploy.sh <commit-sha>
+IMAGE_PREFIX=ghcr.io/<owner>/ scripts/deploy/rollback.sh
 ```
 
-## References
+`deploy.sh` goes back to the previous version if a service is not healthy. Set `JWT_SECRET`, `BACK2_INTERNAL_KEY` and `CORS_ORIGINS` in a `.env` file next to `docker-compose.yml`; the defaults are for development only. The service URLs in the frontend are fixed when its image is built, so set the `VITE_*` values in the build environment.
 
-- `ARCHITECTURE.md`
-- `KAFKA_SETUP.md`
-- `TEAM_SETUP.md`
+## More
+
+- `ARCHITECTURE.md`: how the parts work together
+- `KAFKA_SETUP.md`: running Kafka locally
+- `PENDING_WORK.md`: status and roadmap

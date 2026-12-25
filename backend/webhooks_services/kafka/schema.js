@@ -10,6 +10,12 @@ function normalizeSchemaVersion(value) {
   return version;
 }
 
+/** "12" -> 12; null when absent; any other value is returned as is, so validation rejects it. */
+function normalizeProjectId(value) {
+  if (value === null || value === undefined || value === "") return null;
+  return /^\d+$/.test(String(value)) ? Number(value) : value;
+}
+
 /**
  * Validate a fully-enriched event object.
  * @param {object} event
@@ -33,6 +39,10 @@ function validateEvent(event) {
   const schemaVersion = normalizeSchemaVersion(event.schema_version);
   if (!schemaVersion || !SUPPORTED_SCHEMA_VERSIONS.has(schemaVersion)) {
     return `schema_version must be one of: ${[...SUPPORTED_SCHEMA_VERSIONS].join(", ")}`;
+  }
+
+  if (event.project_id != null && !Number.isInteger(normalizeProjectId(event.project_id))) {
+    return "project_id must be an integer";
   }
 
   // rating-specific rule
@@ -68,8 +78,7 @@ function validateEvent(event) {
 
 export {
   CURRENT_SCHEMA_VERSION,
-  SUPPORTED_SCHEMA_VERSIONS,
+  normalizeProjectId,
   normalizeSchemaVersion,
   validateEvent,
-  VALID_EVENT_TYPES,
 };

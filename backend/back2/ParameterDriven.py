@@ -27,7 +27,6 @@ class ParameterDrivenRecommender:
 
     def __init__(self):
         self.df = None
-        self.schema_map = None
         self.target_col = None
         self.feature_cols = None
         self.column_transformer = None
@@ -46,7 +45,6 @@ class ParameterDrivenRecommender:
                         'feature_cols' (list of columns for similarity).
         """
         self.df = df.copy()
-        self.schema_map = schema_map
         self.target_col = schema_map.get("target_column")
         if not self.target_col or self.target_col not in df.columns:
             raise ValueError(
@@ -123,15 +121,9 @@ class ParameterDrivenRecommender:
         for col in self._numeric_cols:
             if col in fit_df.columns:
                 self._numeric_means[col] = float(fit_df[col].mean())
-        print("Parameter-driven recommender fitted.")
 
     def _most_frequent_targets(self, n: int):
         """Return top-n most frequent valid target values. Used as fallback when similarity path fails or returns empty."""
-        def _valid(v):
-            if v is None or (isinstance(v, float) and pd.isna(v)):
-                return False
-            s = str(v).strip().lower()
-            return len(s) > 0 and s not in ("nan", "none", "null")
         if self.df is None or self.target_col not in self.df.columns:
             return []
         targets = (
@@ -148,24 +140,16 @@ class ParameterDrivenRecommender:
         max_count = float(counts.max()) if len(counts) else 1.0
         out = []
         for k, v in counts.items():
-            if _valid(k):
-                out.append({"value": str(k), "score": round(float(v / max_count), 4)})
+            out.append({"value": str(k), "score": round(float(v / max_count), 4)})
         return out
 
-    def recommend(self, context: dict, n: int = 10, exclude_seen: bool = False):
+    def recommend(self, context: dict, n: int = 10):
         """
-        Get top-n recommended values for the target column given a context.
-        exclude_seen=False: rank by similarity (recommend targets that match the criteria).
+        Get top-n recommended values for the target column given a context, ranked by similarity.
         Always returns at least something: falls back to most-frequent targets if similarity path fails or is empty.
         """
         if self.feature_matrix_ is None or self.df is None:
             return self._most_frequent_targets(n)
-
-        def _valid_value(v):
-            if v is None or (isinstance(v, float) and pd.isna(v)):
-                return False
-            s = str(v).strip().lower()
-            return len(s) > 0 and s not in ("nan", "none", "null")
 
         # Normalize context keys to match feature_cols (case-insensitive, strip)
         context_clean = {}
@@ -234,22 +218,10 @@ class ParameterDrivenRecommender:
         agg = work.groupby("_target", as_index=False)["_sim"].mean()
         agg = agg.sort_values("_sim", ascending=False)
 
-        if exclude_seen and use_cols:
-            exact = work.copy()
-            for col in use_cols:
-                val = str(context_clean.get(col, "")).strip()
-                exact = exact[exact[col].astype(str).str.strip() == val]
-            if not exact.empty:
-                exact_targets = set(exact["_target"].unique())
-                agg = agg[~agg["_target"].isin(exact_targets)]
-
         result = []
         for _, row in agg.head(n).iterrows():
-            val = row["_target"]
-            if _valid_value(val):
-                sc = float(row["_sim"])
-                sc = max(0.0, min(1.0, sc))  # clamp to [0,1] for display
-                result.append({"value": str(val), "score": round(sc, 4)})
+            score = max(0.0, min(1.0, float(row["_sim"])))  # clamp to [0,1] for display
+            result.append({"value": str(row["_target"]), "score": round(score, 4)})
 
         if not result:
             return self._most_frequent_targets(n)

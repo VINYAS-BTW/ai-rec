@@ -23,8 +23,6 @@ sleep 5
 
 # ── PostgreSQL restore ────────────────────────────────────────────────────────
 log "Restoring PostgreSQL from $PG_FILE"
-docker compose exec -T db psql -U postgres -c "DROP DATABASE IF EXISTS airec_restore;" 2>/dev/null || true
-docker compose exec -T db psql -U postgres -c "CREATE DATABASE airec_restore;" 2>/dev/null || true
 docker compose exec -T db pg_restore \
   -U postgres \
   -d airec \
@@ -36,8 +34,7 @@ log "PostgreSQL restore complete"
 # ── Redis restore ─────────────────────────────────────────────────────────────
 if [[ -n "$REDIS_FILE" && -f "$REDIS_FILE" ]]; then
   log "Restoring Redis from $REDIS_FILE"
-  docker compose exec -T redis redis-cli SHUTDOWN NOSAVE 2>/dev/null || true
-  sleep 2
+  docker compose stop redis   # so it cannot write its own snapshot over the restored one
   docker compose cp "$REDIS_FILE" redis:/data/dump.rdb
   docker compose start redis
   log "Redis restore complete"

@@ -2,11 +2,19 @@
 
 @import "tailwindcss";
 
-@theme{
-  --font-main:"Bricolage Grotesque", sans-serif;
-  --font-sec:"Space Grotesk", sans-serif;
-  --font-third:"Red Hat Display", sans-serif
+@theme {
+  --font-main: "Bricolage Grotesque", sans-serif;
+  --font-sec: "Space Grotesk", sans-serif;
+  --font-third: "Red Hat Display", sans-serif;
 }
+
+@utility scrollbar-hide {
+  scrollbar-width: none;
+  &::-webkit-scrollbar {
+    display: none;
+  }
+}
+
 html, body {
-  overflow-x: hidden; 
+  overflow-x: hidden;
 }
