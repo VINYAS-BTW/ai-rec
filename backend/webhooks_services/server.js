@@ -7,6 +7,7 @@ import { connectProducer, disconnectProducer } from "./kafka/producer.js";
 import { requireApiKey } from "./middlewares/apiKey.js";
 import appRoutes from "./routes/apps.js";
 import eventRoutes from "./routes/events/index.js";
+import modelRoutes from "./routes/models.js";
 import recommendRoutes from "./routes/recommend.js";
 import webhookRoutes from "./routes/webhooks.js";
 
@@ -65,6 +66,7 @@ const trafficLimit = parseInt(process.env.RATE_LIMIT_TRAFFIC || "1000", 10);
 
 app.use("/api/webhooks", limiter(dashboardLimit), webhookRoutes);
 app.use("/api/apps", limiter(dashboardLimit), appRoutes);
+app.use("/api/models", limiter(trafficLimit), requireApiKey, modelRoutes);
 app.use("/api/recommend", limiter(trafficLimit), requireApiKey, recommendRoutes);
 app.use("/api/events", limiter(trafficLimit), requireApiKey, eventRoutes);
 

@@ -3,10 +3,9 @@
 import { useMemo, useRef, useState } from "react";
 import { Line, RoundedBox } from "@react-three/drei";
 import { useFrame } from "@react-three/fiber";
-import { useReducedMotion } from "framer-motion";
-import { MathUtils, Vector3 } from "three";
+import { MathUtils } from "three";
 import { C } from "./palette";
-import { Ball, Label } from "./parts";
+import { Ball, Core, Label, Pulse } from "./parts";
 import Rig from "./Rig";
 import Scene from "./Scene";
 
@@ -18,46 +17,6 @@ const SERVICE = {
 };
 const PROJECT_COLORS = { ready: C.rose700, processing: C.cyan700, pending: C.amber500, error: C.slate400 };
 const MAX_PROJECTS = 24;
-const CENTER = new Vector3();
-
-/** The logo's three layers, breathing. */
-function Core() {
-  const ref = useRef(null);
-  const reduced = useReducedMotion();
-  useFrame(({ clock }) => {
-    const gap = reduced ? 0.5 : 0.5 + Math.sin(clock.elapsedTime * 1.4) * 0.07;
-    ref.current.children.forEach((layer, i) => {
-      layer.position.y = (1 - i) * gap;
-    });
-  });
-  return (
-    <group ref={ref}>
-      {[C.rose700, C.ink, C.cyan700].map((color) => (
-        <RoundedBox key={color} args={[1.7, 0.24, 1.7]} radius={0.1} rotation={[0, Math.PI / 4, 0]}>
-          <meshStandardMaterial color={color} roughness={0.3} />
-        </RoundedBox>
-      ))}
-    </group>
-  );
-}
-
-/** A dot that travels from a running service to the core. */
-function Pulse({ from, offset }) {
-  const ref = useRef(null);
-  const start = useMemo(() => new Vector3(...from), [from]);
-  const reduced = useReducedMotion();
-  useFrame(({ clock }) => {
-    const t = reduced ? 0.5 : (clock.elapsedTime * 0.35 + offset) % 1;
-    ref.current.position.lerpVectors(start, CENTER, t);
-    ref.current.scale.setScalar(Math.sin(t * Math.PI) * 0.07 + 0.001);
-  });
-  return (
-    <mesh ref={ref}>
-      <sphereGeometry args={[1, 12, 12]} />
-      <meshBasicMaterial color={C.rose500} />
-    </mesh>
-  );
-}
 
 function Service({ service, index, total }) {
   const position = useMemo(() => {
@@ -122,7 +81,7 @@ export default function WorkspaceMap({ services, projects, onOpenProject, classN
   return (
     <Scene
       label="Map of your services and projects"
-      fit={[10.4, 7.6]}
+      fit={[10.6, 8.8]}
       from={[0, 0.38, 1]}
       className={className}
       fallback={fallback}

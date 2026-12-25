@@ -1,11 +1,12 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Activity, Check, Clock, Copy, Globe, Key, Plus, Server } from "lucide-react";
 import { toast } from "react-toastify";
 import { API_WEBHOOK, webhooks } from "@/api";
 import { Button, Card, EmptyState, ErrorNote, Field, Input, PageShell, StatCard } from "@/components/ui";
 import useWorkspaceSummary from "@/hooks/useWorkspaceSummary";
+import { AppsOrbit } from "@/scenes";
 
 function ApiKey({ value }) {
   const [copied, setCopied] = useState(false);
@@ -85,7 +86,13 @@ function RegisterApp({ onRegistered }) {
 
 export default function Webhooks() {
   const { apps, usage, totalRequests, loading, error, reload } = useWorkspaceSummary();
+  const [selectedId, setSelectedId] = useState(null);
+  const selectedRef = useRef(null);
   const requests = Object.fromEntries(usage.map((u) => [u.app_name, Number(u.usage_count) || 0]));
+
+  useEffect(() => {
+    selectedRef.current?.scrollIntoView({ block: "center", behavior: "smooth" });
+  }, [selectedId]);
 
   return (
     <PageShell
@@ -104,6 +111,16 @@ export default function Webhooks() {
         />
       </div>
 
+      {apps.length > 0 && (
+        <AppsOrbit
+          apps={apps}
+          requests={requests}
+          selectedId={selectedId}
+          onSelect={setSelectedId}
+          className="h-[320px] sm:h-[440px]"
+        />
+      )}
+
       <RegisterApp onRegistered={reload} />
 
       <Card className="p-6 lg:p-8">
@@ -117,7 +134,13 @@ export default function Webhooks() {
         ) : (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
             {apps.map((app) => (
-              <div key={app.id} className="min-w-0 p-5 border border-slate-200 rounded-2xl space-y-4 font-third">
+              <div
+                key={app.id}
+                ref={app.id === selectedId ? selectedRef : null}
+                className={`min-w-0 p-5 border rounded-2xl space-y-4 font-third transition-colors ${
+                  app.id === selectedId ? "border-rose-500 bg-rose-50" : "border-slate-200"
+                }`}
+              >
                 <div>
                   <h3 className="text-lg font-bold text-slate-900 font-main break-words">{app.app_name}</h3>
                   <p className="flex items-center gap-2 text-sm text-slate-600 mt-1">

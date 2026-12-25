@@ -43,7 +43,7 @@ With shadow testing on, a share of requests also runs the challenger. Its result
 ## Recommendations
 
 - **Dashboard:** `GET /project/{id}/recommendations` on the ML backend.
-- **External application:** `POST /api/recommend` on webhooks. After the response is sent, webhooks counts the request, logs an event, and posts the result to the application's webhook URL.
+- **External application:** `GET /api/models` on webhooks shows what is available (webhooks asks the ML backend with the internal key), then `POST /api/recommend`. After the response is sent, webhooks counts the request, logs an event, and posts the result to the application's webhook URL.
 - **Domain agents:** `/agent/v1/*` answers for a logistics or supply chain domain by picking the user's matching trained project.
 - **Super agent:** `/superagent/v1/chat` works out the domain, constraints and result count from a message using rules, then uses the same path. Chat sessions are held in memory and end when the service restarts.
 

@@ -1,6 +1,7 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { useRouter } from "next/navigation";
 import {
   Activity,
   Cpu,
@@ -32,6 +33,7 @@ import {
   StatusBadge,
 } from "@/components/ui";
 import useServiceHealth from "@/hooks/useServiceHealth";
+import { EventHelix, SplitFlow, VersionPodium, WorkspaceMap } from "@/scenes";
 
 const SectionTitle = ({ children }) => <h2 className="text-lg font-bold text-slate-900 font-third">{children}</h2>;
 const Loading = () => <p className="text-sm text-slate-500 font-third py-8 text-center">Loading…</p>;
@@ -77,9 +79,17 @@ const breakdown = (counts = {}) =>
 function HealthTab() {
   const services = useServiceHealth();
   const { data, error } = useBackend("/system/metrics", 30_000);
+  const { data: projects } = useBackend("/projects/");
+  const router = useRouter();
   const kafka = data?.kafka;
   return (
     <div className="space-y-6">
+      <WorkspaceMap
+        services={services}
+        projects={projects || []}
+        onOpenProject={(id) => router.push(`/app/studio?project=${id}`)}
+        className="h-[320px] sm:h-[420px]"
+      />
       <ServiceHealth services={services} />
       {error && <ErrorNote>{error}</ErrorNote>}
       {data && (
@@ -123,6 +133,7 @@ const ROLE_STYLES = {
 function RegistryEntries({ project }) {
   const base = `/project/${project.id}/model-registry`;
   const { data, error, reload } = useBackend(base);
+  const [selectedId, setSelectedId] = useState(null);
   const change = (entry, action) =>
     runAction(() => backend(`${base}/${entry.id}/${action}`, { method: "POST" }), reload);
 
@@ -132,10 +143,25 @@ function RegistryEntries({ project }) {
       {error && <ErrorNote>{error}</ErrorNote>}
       {!data && !error && <Loading />}
       {data?.entries.length === 0 && <EmptyState Icon={Layers} title="No versions yet" />}
+      {data?.entries.length > 0 && (
+        <VersionPodium
+          entries={data.entries.map((entry) => ({
+            id: entry.id,
+            version: entry.version,
+            role: entry.role,
+            note: entry.role === "champion" ? "live" : entry.retired_at ? "retired" : "",
+          }))}
+          selectedId={selectedId}
+          onSelect={setSelectedId}
+          className="h-[280px]"
+        />
+      )}
       {data?.entries.map((entry) => (
         <div
           key={entry.id}
-          className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl bg-slate-50 border border-slate-200 font-third"
+          className={`flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl border font-third transition-colors ${
+            entry.id === selectedId ? "border-rose-500 bg-rose-50" : "border-slate-200 bg-slate-50"
+          }`}
         >
           <div>
             <p className="flex items-center gap-2 text-sm font-bold text-slate-900">
@@ -293,6 +319,7 @@ function ExperimentDetail({ experiment, onChanged }) {
   return (
     <Card className="p-6 space-y-4 font-third">
       <SectionTitle>{experiment.name}</SectionTitle>
+      <SplitFlow variants={experiment.variants} moving={experiment.status === "running"} className="h-[240px]" />
       {error && <ErrorNote>{error}</ErrorNote>}
       {!data && !error && <Loading />}
       {data?.variants.map((v) => (
@@ -424,6 +451,13 @@ const EVENT_STYLES = {
 
 function EventsTab() {
   const { data, error, reload } = useBackend("/kafka/events?limit=50", 10_000);
+  const [selectedId, setSelectedId] = useState(null);
+  const listRef = useRef(null);
+  useEffect(() => {
+    const list = listRef.current;
+    const row = list?.querySelector("[data-selected]");
+    if (row) list.scrollTo({ top: row.offsetTop - list.offsetTop, behavior: "smooth" });
+  }, [selectedId]);
   return (
     <Card className="p-6 space-y-4">
       <div className="flex items-center justify-between gap-4">
@@ -440,13 +474,19 @@ function EventsTab() {
         </EmptyState>
       )}
       {data?.events.length > 0 && (
-        <ul className="space-y-2 max-h-[560px] overflow-y-auto pr-1 font-third">
+        <EventHelix events={data.events} selectedId={selectedId} onSelect={setSelectedId} className="h-[220px]" />
+      )}
+      {data?.events.length > 0 && (
+        <ul ref={listRef} className="space-y-2 max-h-[560px] overflow-y-auto pr-1 font-third">
           {data.events.map((ev) => {
             const { Icon, className } = EVENT_STYLES[ev.event_type] || { Icon: Activity };
             return (
               <li
                 key={ev.event_id}
-                className="flex flex-wrap items-center gap-x-4 gap-y-1 p-3 rounded-2xl bg-slate-50 border border-slate-200 text-xs text-slate-500"
+                data-selected={ev.event_id === selectedId || undefined}
+                className={`flex flex-wrap items-center gap-x-4 gap-y-1 p-3 rounded-2xl border text-xs text-slate-500 ${
+                  ev.event_id === selectedId ? "border-rose-500 bg-rose-50" : "border-slate-200 bg-slate-50"
+                }`}
               >
                 <Pill className={className}>
                   <Icon className="w-3 h-3" />

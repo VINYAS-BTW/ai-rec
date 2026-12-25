@@ -69,12 +69,16 @@ curl -X POST http://localhost:3001/api/recommend \
 
 | Model type | Trained from | Send |
 |---|---|---|
-| Parameter-driven | One file with a target column | `item_title` |
+| Parameter-driven | One file with a target column | `item_title`, `filters`, or both |
 | Content | Items file | `item_title` |
 | Collaborative | Ratings file | `user_id` |
-| Hybrid | Items and ratings files | `item_title` |
+| Hybrid | Items and ratings files | `item_title`, `filters`, or both |
 
-To see the whole exchange, including the webhook your application would receive, run the test app in `webhook-demo/` (see its README).
+`filters` is an object of column names and wanted values, such as `{"mode": "air", "cost_per_kg": 5}`. `n` sets the number of results (1 to 50, 10 if left out).
+
+With the same key, `GET /api/models` lists every trained model, and `GET /api/models/{id}` gives the items, users and filters a request to that model can use (up to 200 values each).
+
+To go through all of this as a customer would, including the webhook, run the app in `webhook-demo/` (see its README).
 
 ## Main endpoints
 
@@ -82,7 +86,7 @@ To see the whole exchange, including the webhook your application would receive,
 
 **ML backend** (full list at `http://localhost:8000/docs`): `POST /create-project/`, `GET /projects/`, `GET /project/{id}/status`, `GET /project/{id}/recommendations`, `POST /project/{id}/retrain`
 
-**Webhooks:** `POST /api/apps/register`, `GET /api/apps`, `GET /api/apps/usage`, `POST /api/recommend`, `POST /api/events/{click|rating|skip|dwell}`, `GET /api/webhooks/metrics`
+**Webhooks:** `POST /api/apps/register`, `GET /api/apps`, `GET /api/apps/usage`, `GET /api/models`, `GET /api/models/{id}`, `POST /api/recommend`, `POST /api/events/{click|rating|skip|dwell}`, `GET /api/webhooks/metrics`
 
 ## Repository layout
 
@@ -102,7 +106,7 @@ frontend/s/src/
   scenes/               the 3D scenes
   components/, hooks/, context/
   api.js                every request to the three services
-webhook-demo/           separate app that plays a customer, for testing webhooks
+webhook-demo/           separate app that plays a customer: registers, asks for recommendations, receives webhooks
 k8s/                    Kubernetes manifests
 scripts/deploy/         deploy.sh, rollback.sh
 scripts/dr/             backup.sh, restore.sh

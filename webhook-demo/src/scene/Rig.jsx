@@ -4,6 +4,7 @@ import { useEffect, useRef } from "react";
 import { useFrame, useThree } from "@react-three/fiber";
 import { useReducedMotion } from "framer-motion";
 import { MathUtils } from "three";
+import { useActive } from "./Station";
 
 const MAX_TILT = 0.6;
 
@@ -15,9 +16,11 @@ export default function Rig({ speed = 0.08, sway = 0, tilt = 0.2, children }) {
   const groupRef = useRef(null);
   const canvas = useThree((state) => state.gl.domElement);
   const reduced = useReducedMotion();
+  const active = useActive();
   const motion = useRef({ turn: 0, tilt, dragging: false, time: 0 });
 
   useEffect(() => {
+    if (!active) return;
     const m = motion.current;
     let last = null;
     const down = (e) => {
@@ -44,7 +47,7 @@ export default function Rig({ speed = 0.08, sway = 0, tilt = 0.2, children }) {
       window.removeEventListener("pointerup", up);
       window.removeEventListener("pointercancel", up);
     };
-  }, [canvas]);
+  }, [canvas, active]);
 
   useFrame((_, delta) => {
     const m = motion.current;

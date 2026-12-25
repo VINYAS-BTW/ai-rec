@@ -6,7 +6,7 @@ import { motion, useMotionValueEvent, useScroll } from "framer-motion";
 import { ArrowRight, Check, Menu, Shuffle, X } from "lucide-react";
 import Tilt from "@/components/Tilt";
 import { useGuard } from "@/context/AuthContext";
-import { FilmMap, PipelineScene } from "@/scenes";
+import { BlockField, FilmMap, ModelYard, PipelineScene, VersionPodium } from "@/scenes";
 import { closest, FILMS } from "@/scenes/films";
 
 const NAV_LINKS = [
@@ -59,15 +59,15 @@ const MODELS = {
     label: "Hybrid",
     title: "Combine both",
     text: "Matches on item attributes and takes the average rating into account.",
-    points: ["Needs items and ratings files", "Filter by any item attribute in the dashboard"],
+    points: ["Needs items and ratings files", "Filter by any item attribute"],
     input: '"item_title": "The Matrix"',
   },
-  parameter: {
+  parameter_driven: {
     label: "Parameter-driven",
     title: "Match on chosen values",
     text: "Pick a target column and get the values that match closest.",
     points: ["Needs a single file", "Works with any kind of data"],
-    input: '"item_title": "The Matrix"',
+    input: '"filters": {"genre": "Drama"}',
   },
 };
 
@@ -314,6 +314,8 @@ function HowItWorks() {
   );
 }
 
+const VERSIONS = [1, 2, 3];
+
 function VersionsDemo() {
   const [champion, setChampion] = useState(2);
   return (
@@ -322,30 +324,31 @@ function VersionsDemo() {
       <p className="font-sec text-gray-700 leading-relaxed mt-2 max-w-md">
         Every training run is saved. Promote a new version when it is better, or go back to an earlier one.
       </p>
-      <div className="mt-7 flex-1 min-h-32 grid grid-cols-3 gap-3 font-third">
-        {[1, 2, 3].map((version) => {
-          const live = version === champion;
-          return (
-            <button
-              key={version}
-              type="button"
-              aria-pressed={live}
-              onClick={() => setChampion(version)}
-              className={`relative flex flex-col justify-end rounded-2xl p-4 text-left cursor-pointer transition-all duration-300 ${
-                live ? "text-white -translate-y-2 shadow-xl" : "bg-white text-gray-800 hover:-translate-y-1"
-              }`}
-            >
-              {live && (
-                <motion.span
-                  layoutId="champion"
-                  className="absolute inset-0 rounded-2xl bg-gradient-to-br from-rose-800 via-neutral-900 to-cyan-900"
-                />
-              )}
-              <span className="relative block font-main text-3xl sm:text-5xl font-bold">v{version}</span>
-              <span className="relative block text-xs sm:text-sm">{live ? "Live" : "Promote"}</span>
-            </button>
-          );
-        })}
+      <VersionPodium
+        entries={VERSIONS.map((version) => ({
+          id: version,
+          version,
+          role: version === champion ? "champion" : "other",
+          note: version === champion ? "live" : "",
+        }))}
+        selectedId={null}
+        onSelect={setChampion}
+        className="flex-1 h-[280px]"
+      />
+      <div role="group" aria-label="Live version" className="grid grid-cols-3 gap-3 font-third">
+        {VERSIONS.map((version) => (
+          <button
+            key={version}
+            type="button"
+            aria-pressed={version === champion}
+            onClick={() => setChampion(version)}
+            className={`rounded-xl py-2.5 text-sm font-bold cursor-pointer transition-colors ${
+              version === champion ? "bg-neutral-900 text-white" : "bg-white text-gray-800 hover:bg-rose-100"
+            }`}
+          >
+            {version === champion ? `v${version} is live` : `Promote v${version}`}
+          </button>
+        ))}
       </div>
     </Tilt>
   );
@@ -440,7 +443,15 @@ function Api() {
             <Points items={active.points} />
           </motion.div>
         </div>
-        <Tilt className="min-w-0 bg-gray-900 rounded-3xl p-6 sm:p-8 shadow-2xl">
+        <div className="min-w-0">
+          <ModelYard
+            label="The four model types"
+            items={Object.entries(MODELS).map(([id, { label }]) => ({ id, type: id, label }))}
+            selectedId={model}
+            onSelect={setModel}
+            className="h-[220px] sm:h-[260px]"
+          />
+          <Tilt className="bg-gray-900 rounded-3xl p-6 sm:p-8 shadow-2xl">
           <pre className="font-mono text-sm leading-relaxed text-gray-300 overflow-x-auto">
             <code>
               {'import requests\n\nresponse = requests.post(\n    "http://localhost:3001/api/recommend",\n'}
@@ -457,7 +468,8 @@ function Api() {
               {',\n    },\n)\n\nfor item in response.json()["recommendations"]:\n    print(item)'}
             </code>
           </pre>
-        </Tilt>
+          </Tilt>
+        </div>
       </div>
     </section>
   );
@@ -473,18 +485,21 @@ export default function Landing() {
       <Features />
       <Api />
       <section className="px-3 sm:px-6 pb-6">
-        <div className="rounded-3xl py-20 md:py-28 bg-gradient-to-br from-rose-900 via-neutral-950 to-cyan-900 text-center px-5">
+        <div className="relative overflow-hidden rounded-3xl bg-neutral-950 text-center">
+          <BlockField className="!absolute inset-0" />
+          <div className="relative pointer-events-none bg-neutral-950/40 px-5 py-28 md:py-40">
           <h2 className="font-main text-4xl md:text-6xl font-extrabold text-white mb-5">AiREC is in testing</h2>
           <p className="font-sec text-xl text-rose-50 max-w-2xl mx-auto mb-10">
             It is free to use while we test it. Try it with your own data.
           </p>
           <Link
             href="/signup"
-            className="group font-sec inline-flex items-center gap-3 px-10 py-5 rounded-full text-lg font-bold bg-white text-rose-800 hover:bg-rose-50"
+            className="pointer-events-auto group font-sec inline-flex items-center gap-3 px-10 py-5 rounded-full text-lg font-bold bg-white text-rose-800 hover:bg-rose-50"
           >
             Get started
             <ArrowRight className="w-6 h-6 group-hover:translate-x-1 transition-transform" />
           </Link>
+          </div>
         </div>
       </section>
       <footer className="max-w-7xl mx-auto px-5 sm:px-10 py-10 flex flex-col md:flex-row justify-between gap-3 font-sec text-sm text-gray-600">

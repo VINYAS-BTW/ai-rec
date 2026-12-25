@@ -47,3 +47,12 @@ export const Problem = ({ children }) => (
     {children}
   </p>
 );
+
+export const Select = ({ label, children, ...props }) => (
+  <label className="block min-w-0">
+    <span className="block text-sm font-bold text-slate-800 mb-1.5 truncate">{label}</span>
+    <select {...props} className={`${CONTROL} cursor-pointer`}>
+      {children}
+    </select>
+  </label>
+);

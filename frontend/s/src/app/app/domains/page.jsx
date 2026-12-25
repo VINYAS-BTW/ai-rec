@@ -9,7 +9,9 @@ import RecommendationList from "@/components/RecommendationList";
 import SearchableSelect from "@/components/SearchableSelect";
 import { Button, Card, ErrorNote, Field, Input, PageShell, StatusBadge } from "@/components/ui";
 import { DOMAIN_GROUPS } from "@/domains";
+import { SupplyMap } from "@/scenes";
 
+const ALL_DOMAINS = Object.values(DOMAIN_GROUPS).flatMap((g) => g.domains);
 const POLL_MS = 2500;
 const ICONS = { logistics: Truck, supply: Package };
 const FILE_KINDS = ["content", "interactions"];
@@ -272,12 +274,25 @@ export default function DomainAgents() {
     toast.success("Training started.");
   };
 
+  const chooseDomain = (id) => {
+    const nextGroup = Object.keys(DOMAIN_GROUPS).find((key) => DOMAIN_GROUPS[key].domains.some((d) => d.id === id));
+    setGroup(nextGroup);
+    setDomainIds((prev) => ({ ...prev, [nextGroup]: id }));
+  };
+
   return (
     <PageShell
       narrow
       title="Logistics & supply chain"
       description="Prebuilt models for common logistics and supply chain choices. Train them on the sample data or your own, then ask for recommendations that fit your constraints."
     >
+      <SupplyMap
+        domains={ALL_DOMAINS}
+        selectedId={domain.id}
+        onSelect={chooseDomain}
+        className="h-[280px] sm:h-[420px]"
+      />
+
       <Segmented
         label="Industry"
         value={group}
@@ -299,7 +314,7 @@ export default function DomainAgents() {
           <Segmented
             label="Domain"
             value={domain.id}
-            onChange={(id) => setDomainIds((prev) => ({ ...prev, [group]: id }))}
+            onChange={chooseDomain}
             options={domains}
           />
         )}

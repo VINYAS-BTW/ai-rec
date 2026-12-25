@@ -1726,6 +1726,24 @@ def get_projects(
     return projects
 
 
+@app.get("/internal/models")
+def list_ready_models(
+    current_user_id: int = Depends(get_current_user_id),
+    db: Session = Depends(database.get_db),
+):
+    """Every model that can serve recommendations. For the webhooks service only, never for users."""
+    if current_user_id != -1:
+        raise HTTPException(status_code=403, detail="Only the internal key can list all models.")
+    project = models.RecommenderProject
+    rows = (
+        db.query(project.id, project.project_name, project.model_type)
+        .filter(project.status == models.ProjectStatus.READY, project.mlflow_model_name.isnot(None))
+        .order_by(desc(project.id))
+        .all()
+    )
+    return [{"id": r.id, "name": r.project_name, "model_type": r.model_type} for r in rows]
+
+
 @app.get("/kafka/status")
 def kafka_status():
     return get_kafka_status()

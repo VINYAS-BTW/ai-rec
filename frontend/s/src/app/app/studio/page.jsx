@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useCallback, useEffect, useState } from "react";
+import { Suspense, useCallback, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import { CheckCircle2, Clock, Layers, MousePointerClick, RotateCw, Sparkles, Trash2 } from "lucide-react";
 import { toast } from "react-toastify";
@@ -8,9 +8,10 @@ import { backend } from "@/api";
 import CreateProjectForm from "@/components/CreateProjectForm";
 import RecommendationTester from "@/components/RecommendationTester";
 import { Card, EmptyState, ErrorNote, PageShell, Pill, StatCard, StatusBadge } from "@/components/ui";
-import { PipelineScene } from "@/scenes";
+import { ModelYard, PipelineScene } from "@/scenes";
 
 const POLL_MS = 3000;
+const ON_STAGE = 12;
 const isTraining = (p) => p.status === "processing" || p.status === "pending";
 
 const IconButton = ({ label, Icon, onClick, className }) => (
@@ -29,7 +30,7 @@ function TestPanel({ project }) {
   if (!project) {
     return (
       <EmptyState Icon={MousePointerClick} title="Select a project to try it">
-        Choose one from your projects list, or create one above.
+        Click a model above, choose one from your projects list, or create a new one.
       </EmptyState>
     );
   }
@@ -64,6 +65,8 @@ function Studio() {
   const [error, setError] = useState("");
   const [selectedId, setSelectedId] = useState(projectToOpen && Number(projectToOpen));
 
+  const testRef = useRef(null);
+
   const selected = projects.find((p) => p.id === selectedId);
   const ready = projects.filter((p) => p.status === "ready").length;
   const training = projects.filter(isTraining).length;
@@ -89,6 +92,11 @@ function Studio() {
     const timer = setInterval(refresh, POLL_MS);
     return () => clearInterval(timer);
   }, [training, refresh]);
+
+  const openProject = (id) => {
+    setSelectedId(id);
+    testRef.current?.scrollIntoView({ block: "start", behavior: "smooth" });
+  };
 
   const onCreated = (project) => {
     setProjects((prev) => [project, ...prev.filter((p) => p.id !== project.id)]);
@@ -132,16 +140,34 @@ function Studio() {
         <StatCard label="Training now" value={loading ? "—" : training} Icon={Clock} />
       </div>
 
+      {projects.length > 0 && (
+        <ModelYard
+          label="Your newest projects. The shape shows the model type."
+          items={projects.slice(0, ON_STAGE).map((p) => ({
+            id: p.id,
+            type: p.model_type,
+            label: p.project_name,
+            training: isTraining(p),
+            failed: p.status === "error",
+          }))}
+          selectedId={selectedId}
+          onSelect={openProject}
+          className="h-[260px] sm:h-[360px]"
+        />
+      )}
+
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-8 items-start">
-        <div className="lg:col-span-2 space-y-8 min-w-0">
+        <div className="lg:col-span-2 flex flex-col gap-8 min-w-0">
           <Card className="p-6 lg:p-8">
             <h2 className="text-2xl font-bold text-slate-900 font-main mb-6">Create a project</h2>
             <CreateProjectForm onCreated={onCreated} />
           </Card>
-          <Card className="p-6 lg:p-8">
-            <h2 className="text-2xl font-bold text-slate-900 font-main mb-6">Test your model</h2>
-            <TestPanel project={selected} />
-          </Card>
+          <div ref={testRef} className={`scroll-mt-20 ${selected ? "order-first" : ""}`}>
+            <Card className="p-6 lg:p-8">
+              <h2 className="text-2xl font-bold text-slate-900 font-main mb-6">Test your model</h2>
+              <TestPanel project={selected} />
+            </Card>
+          </div>
         </div>
 
         <Card className="p-6 lg:sticky lg:top-6">

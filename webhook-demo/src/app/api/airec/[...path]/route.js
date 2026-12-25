@@ -13,6 +13,8 @@ const POST_PATHS = new Set([
   "events/dwell",
 ]);
 
+const MODEL_PATH = /^models(\/\d+)?$/;
+
 /** Calls AiREC as a customer's server would, and reports what came back with server-side timing. */
 async function call(path, init) {
   const startedAt = Date.now();
@@ -38,19 +40,24 @@ async function call(path, init) {
   }
 }
 
+const withKey = (request) => {
+  const apiKey = request.headers.get("x-api-key");
+  return apiKey ? { "x-api-key": apiKey } : {};
+};
+
 export async function GET(request, { params }) {
   const path = (await params).path.join("/");
-  if (path !== "health") return Response.json({ error: "Not found" }, { status: 404 });
-  return call("/health");
+  if (path === "health") return call("/health");
+  if (!MODEL_PATH.test(path)) return Response.json({ error: "Not found" }, { status: 404 });
+  return call(`/api/${path}`, { headers: withKey(request) });
 }
 
 export async function POST(request, { params }) {
   const path = (await params).path.join("/");
   if (!POST_PATHS.has(path)) return Response.json({ error: "Not found" }, { status: 404 });
-  const apiKey = request.headers.get("x-api-key");
   return call(`/api/${path}`, {
     method: "POST",
-    headers: { "Content-Type": "application/json", ...(apiKey && { "x-api-key": apiKey }) },
+    headers: { "Content-Type": "application/json", ...withKey(request) },
     body: await request.text(),
   });
 }

@@ -6,49 +6,34 @@ import { db } from "../db/index.js";
 import { usage } from "../db/schema.js";
 import { emitEvent } from "../kafka/producer.js";
 import { cacheGetOrSet } from "../utils/cache.js";
+import { mlGet, sendMlError } from "../utils/mlBackend.js";
 
 const router = express.Router();
 
-const FASTAPI_URL = (process.env.FASTAPI_URL || "http://localhost:8000").replace(/\/$/, "");
-const FASTAPI_TIMEOUT_MS = 30000;
 const WEBHOOK_TIMEOUT_MS = 10000;
+
+const MAX_RESULTS = 50;
+const RESERVED = ["item_title", "user_id", "n"]; // sent to the ML backend next to the filters
 
 const id = z.union([z.string(), z.number()]).nullish();
 const recommendBodySchema = z.object({
   project_id: z.coerce.number().int().positive(),
   item_title: z.string().trim().min(1).nullish(),
   user_id: id,
+  filters: z
+    .record(z.string(), z.union([z.string(), z.number()]))
+    .refine((filters) => !RESERVED.some((name) => name in filters), `Filters cannot be named ${RESERVED.join(", ")}`)
+    .optional(),
+  n: z.number().int().min(1).max(MAX_RESULTS).default(10),
   session_id: id,
   correlation_id: id,
 });
 
-async function fetchRecommendations({ project_id, item_title, user_id }) {
-  const params = { n: 10 };
+function fetchRecommendations({ project_id, item_title, user_id, filters, n }) {
+  const params = { ...filters, n };
   if (item_title) params.item_title = item_title;
   if (user_id != null) params.user_id = user_id;
-  const headers = process.env.BACK2_INTERNAL_KEY ? { "X-Internal-Key": process.env.BACK2_INTERNAL_KEY } : {};
-  const res = await axios.get(`${FASTAPI_URL}/project/${project_id}/recommendations`, {
-    params,
-    headers,
-    timeout: FASTAPI_TIMEOUT_MS,
-  });
-  return res.data;
-}
-
-function sendRecommendError(res, err) {
-  const status = err.response?.status;
-  const details = err.response?.data?.detail || err.message;
-  console.error("Recommend failed:", status ?? "-", details);
-
-  if (status === 404) {
-    return res.status(404).json({ error: "Project not found or not ready", details });
-  }
-  if (status === 401 || status === 403) {
-    // Our own credentials were refused: a server misconfiguration, not the caller's API key.
-    console.error("The ML backend rejected this service. BACK2_INTERNAL_KEY must match backend/back2/.env.");
-    return res.status(502).json({ error: "Recommendation service is misconfigured" });
-  }
-  return res.status(status || 502).json({ error: "Failed to get recommendations", details });
+  return mlGet(`/project/${project_id}/recommendations`, params);
 }
 
 router.post("/", async (req, res) => {
@@ -56,16 +41,15 @@ router.post("/", async (req, res) => {
   if (!parsed.success) {
     return res.status(400).json({ error: "Invalid request body", details: parsed.error.flatten() });
   }
-  const { project_id, item_title, user_id, session_id, correlation_id } = parsed.data;
+  const { project_id, item_title, user_id, filters, n, session_id, correlation_id } = parsed.data;
+  const query = { project_id, item_title, user_id, filters, n };
   const app = req.registeredApp;
 
   let data;
   try {
-    data = await cacheGetOrSet({ project_id, item_title, user_id }, () =>
-      fetchRecommendations({ project_id, item_title, user_id }),
-    );
+    data = await cacheGetOrSet(query, () => fetchRecommendations(query));
   } catch (err) {
-    return sendRecommendError(res, err);
+    return sendMlError(res, err, "Failed to get recommendations");
   }
 
   const recommendations = data.recommendations || [];

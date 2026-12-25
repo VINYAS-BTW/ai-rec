@@ -1,8 +1,11 @@
 "use client";
 
-import { useLayoutEffect, useMemo, useRef } from "react";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { RoundedBox } from "@react-three/drei";
 import { useFrame, useThree } from "@react-three/fiber";
+import { useReducedMotion } from "framer-motion";
 import { MathUtils, Vector3 } from "three";
+import { C } from "./palette";
 
 const LABEL =
   "absolute left-0 top-0 max-w-[220px] truncate pointer-events-none select-none rounded-full px-2.5 py-1 font-third text-xs font-bold shadow-sm";
@@ -100,6 +103,98 @@ export function Ball({ position, radius, color, onPick, onHover, segments = 24, 
     >
       <sphereGeometry args={[1, segments, segments]} />
       <meshStandardMaterial color={color} roughness={roughness} metalness={0.05} />
+    </mesh>
+  );
+}
+
+/** Hover state and event handlers that make a group clickable. Dragging the scene does not count as a click. */
+export function usePick(onPick) {
+  const [hovered, setHovered] = useState(false);
+  const setCursor = (cursor) => {
+    document.body.style.cursor = cursor;
+  };
+  const handlers = {
+    onClick: (e) => {
+      e.stopPropagation();
+      if (e.delta >= 6) return;
+      onPick();
+    },
+    onPointerOver: (e) => {
+      e.stopPropagation();
+      setHovered(true);
+      setCursor("pointer");
+    },
+    onPointerOut: () => {
+      setHovered(false);
+      setCursor("");
+    },
+  };
+  return [hovered, handlers];
+}
+
+/** An unseen box that catches clicks between the parts of an object. */
+export const HitBox = ({ args, position }) => (
+  <mesh visible={false} position={position}>
+    <boxGeometry args={args} />
+  </mesh>
+);
+
+/** Moves its children to `position` and `scale` smoothly, optionally spinning. */
+export function Eased({ position, scale = 1, spin = 0, children }) {
+  const ref = useRef(null);
+  const reduced = useReducedMotion();
+  const [x, y, z] = position;
+  useFrame((_, delta) => {
+    const { current: group } = ref;
+    const ease = (from, to) => (reduced ? to : MathUtils.damp(from, to, 9, delta));
+    group.position.set(ease(group.position.x, x), ease(group.position.y, y), ease(group.position.z, z));
+    group.scale.setScalar(ease(group.scale.x, scale));
+    group.rotation.y = spin && !reduced ? group.rotation.y + spin * delta : ease(group.rotation.y, 0);
+  });
+  return (
+    <group ref={ref} scale={0.01}>
+      {children}
+    </group>
+  );
+}
+
+/** The logo: three layers, breathing. */
+export function Core() {
+  const ref = useRef(null);
+  const reduced = useReducedMotion();
+  useFrame(({ clock }) => {
+    const gap = reduced ? 0.5 : 0.5 + Math.sin(clock.elapsedTime * 1.4) * 0.07;
+    ref.current.children.forEach((layer, i) => {
+      layer.position.y = (1 - i) * gap;
+    });
+  });
+  return (
+    <group ref={ref}>
+      {[C.rose700, C.ink, C.cyan700].map((color) => (
+        <RoundedBox key={color} args={[1.7, 0.24, 1.7]} radius={0.1} rotation={[0, Math.PI / 4, 0]}>
+          <meshStandardMaterial color={color} roughness={0.3} />
+        </RoundedBox>
+      ))}
+    </group>
+  );
+}
+
+const CENTER = new Vector3();
+
+/** A dot that travels from `from` to the middle of the scene, over and over. */
+export function Pulse({ from, offset }) {
+  const ref = useRef(null);
+  const start = useMemo(() => new Vector3(...from), [from]);
+  const reduced = useReducedMotion();
+  useFrame(({ clock }) => {
+    const t = reduced ? 0.5 : (clock.elapsedTime * 0.35 + offset) % 1;
+    ref.current.position.lerpVectors(start, CENTER, t);
+    ref.current.scale.setScalar(Math.sin(t * Math.PI) * 0.07 + 0.001);
+  });
+  return (
+    <mesh ref={ref}>
+      <sphereGeometry args={[1, 12, 12]} />
+      <meshBasicMaterial color={C.rose500} />
     </mesh>
   );
 }
