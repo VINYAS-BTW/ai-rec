@@ -1,4 +1,4 @@
-FROM node:20-bookworm-slim AS build
+FROM node:22-bookworm-slim AS build
 
 WORKDIR /app
 
@@ -7,20 +7,21 @@ RUN npm ci
 
 COPY . .
 
-ARG VITE_AUTH_API_URL=http://localhost:8080
-ARG VITE_ML_API_URL=http://localhost:8000
-ARG VITE_WEBHOOK_API_URL=http://localhost:3001
+ARG NEXT_PUBLIC_AUTH_API_URL=http://localhost:8080
+ARG NEXT_PUBLIC_ML_API_URL=http://localhost:8000
+ARG NEXT_PUBLIC_WEBHOOK_API_URL=http://localhost:3001
 
-ENV VITE_AUTH_API_URL=$VITE_AUTH_API_URL \
-    VITE_ML_API_URL=$VITE_ML_API_URL \
-    VITE_WEBHOOK_API_URL=$VITE_WEBHOOK_API_URL
+ENV NEXT_PUBLIC_AUTH_API_URL=$NEXT_PUBLIC_AUTH_API_URL \
+    NEXT_PUBLIC_ML_API_URL=$NEXT_PUBLIC_ML_API_URL \
+    NEXT_PUBLIC_WEBHOOK_API_URL=$NEXT_PUBLIC_WEBHOOK_API_URL \
+    NEXT_TELEMETRY_DISABLED=1
 
 RUN npm run build
 
 FROM nginx:1.27-alpine
 
 COPY nginx.conf /etc/nginx/conf.d/default.conf
-COPY --from=build /app/dist /usr/share/nginx/html
+COPY --from=build /app/out /usr/share/nginx/html
 
 EXPOSE 80
 

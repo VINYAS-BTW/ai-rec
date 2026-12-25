@@ -1,5 +1,6 @@
-import useServiceHealth from "../hooks/useServiceHealth";
-import { Card, Pill } from "./ui";
+"use client";
+
+import { Card, Pill } from "@/components/ui";
 
 const STYLES = {
   ok: { text: "Operational", pill: "bg-emerald-100 text-emerald-700" },
@@ -8,8 +9,8 @@ const STYLES = {
   checking: { text: "Checking…" },
 };
 
-export default function ServiceHealth() {
-  const services = useServiceHealth();
+/** One card per service, from useServiceHealth. */
+export default function ServiceHealth({ services }) {
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-4">
       {services.map(({ key, label, url, status, latency }) => (

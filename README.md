@@ -6,7 +6,7 @@ AiREC is a multi-service recommendation platform. Upload CSV data, train a recom
 
 | Service | Port | Responsibility |
 |---|---:|---|
-| Frontend (`frontend/s`) | 5173 | Dashboard (React, Vite) |
+| Frontend (`frontend/s`) | 5173 | Dashboard (Next.js, three.js) |
 | Auth (`backend/auth`) | 8080 | Sign-up, login, Google sign-in, JWT |
 | ML backend (`backend/back2`) | 8000 | Projects, training, recommendations, domain agents, experiments |
 | Webhooks (`backend/webhooks_services`) | 3001 | App registration, API keys, public recommend API, feedback events |
@@ -74,6 +74,8 @@ curl -X POST http://localhost:3001/api/recommend \
 | Collaborative | Ratings file | `user_id` |
 | Hybrid | Items and ratings files | `item_title` |
 
+To see the whole exchange, including the webhook your application would receive, run the test app in `webhook-demo/` (see its README).
+
 ## Main endpoints
 
 **Auth:** `POST /auth/signup`, `POST /auth/login`, `GET /auth/google`
@@ -96,8 +98,11 @@ backend/
   webhooks_services/    Express service, plus workers/ for the consumer and rollups
   agent_datasets/       sample logistics and supply chain CSVs
 frontend/s/src/
-  pages/, components/, hooks/, context/
+  app/                  one folder per page (app/app/ is the signed-in part)
+  scenes/               the 3D scenes
+  components/, hooks/, context/
   api.js                every request to the three services
+webhook-demo/           separate app that plays a customer, for testing webhooks
 k8s/                    Kubernetes manifests
 scripts/deploy/         deploy.sh, rollback.sh
 scripts/dr/             backup.sh, restore.sh
@@ -112,7 +117,7 @@ IMAGE_PREFIX=ghcr.io/<owner>/ scripts/deploy/deploy.sh <commit-sha>
 IMAGE_PREFIX=ghcr.io/<owner>/ scripts/deploy/rollback.sh
 ```
 
-`deploy.sh` goes back to the previous version if a service is not healthy. Set `JWT_SECRET`, `BACK2_INTERNAL_KEY` and `CORS_ORIGINS` in a `.env` file next to `docker-compose.yml`; the defaults are for development only. The service URLs in the frontend are fixed when its image is built, so set the `VITE_*` values in the build environment.
+`deploy.sh` goes back to the previous version if a service is not healthy. Set `JWT_SECRET`, `BACK2_INTERNAL_KEY` and `CORS_ORIGINS` in a `.env` file next to `docker-compose.yml`; the defaults are for development only. The service URLs in the frontend are fixed when its image is built, so set the `NEXT_PUBLIC_*` values in the build environment.
 
 ## More
 

@@ -1,7 +1,7 @@
 # AiREC architecture
 
 ```text
- Dashboard (React, 5173)                       External applications
+ Dashboard (Next.js, 5173)                     External applications
    │ JWT            │ JWT        │ no auth              │ x-api-key
    ▼                ▼            ▼                      ▼
  Auth (8080)   ML backend (8000) ◄── internal key ── Webhooks (3001) ──► app webhook URLs
@@ -20,7 +20,7 @@
 - **ML backend** (FastAPI) checks the JWT with the shared `JWT_SECRET`. Users see their own projects, plus older projects that have no owner. Other services call it with `X-Internal-Key`.
 - **Webhooks** (Express) is the public API for external applications. It checks the API key, caches results in Redis, and calls the ML backend with the internal key.
 - **Webhooks consumer** reads the Kafka topic and writes to PostgreSQL.
-- **Frontend** sends every request through `src/api.js`. A 401 from the ML backend signs the user out.
+- **Frontend** (Next.js) is exported as static files and runs entirely in the browser. It sends every request through `src/api.js`. A 401 from the ML backend signs the user out.
 
 ## Training
 

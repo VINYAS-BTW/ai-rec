@@ -1,10 +1,12 @@
+"use client";
+
 import { useEffect, useState } from "react";
 import { Play } from "lucide-react";
-import { backend } from "../api";
-import ConstraintFields from "./ConstraintFields";
-import RecommendationList from "./RecommendationList";
-import SearchableSelect from "./SearchableSelect";
-import { Button, ErrorNote, Pill } from "./ui";
+import { backend } from "@/api";
+import ConstraintFields from "@/components/ConstraintFields";
+import RecommendationList from "@/components/RecommendationList";
+import SearchableSelect from "@/components/SearchableSelect";
+import { Button, ErrorNote, Pill } from "@/components/ui";
 
 /** What each model type can be asked with, and where its options come from. */
 const INPUTS = {
@@ -111,7 +113,7 @@ export default function RecommendationTester({ project }) {
         </Button>
       )}
 
-      {results && <RecommendationList items={results} />}
+      {results && <RecommendationList map items={results} />}
     </form>
   );
 }

@@ -1,16 +1,12 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { backend, webhooks } from "../api";
+import { backend, webhooks } from "@/api";
 
 /** Projects, registered apps and request counts. A service that is down leaves its list empty. */
 export default function useWorkspaceSummary() {
   const [state, setState] = useState({ projects: [], apps: [], usage: [], loading: true, error: "" });
 
   const reload = useCallback(async () => {
-    const results = await Promise.allSettled([
-      backend("/projects/"),
-      webhooks("/apps"),
-      webhooks("/apps/usage"),
-    ]);
+    const results = await Promise.allSettled([backend("/projects/"), webhooks("/apps"), webhooks("/apps/usage")]);
     const [projects, apps, usage] = results.map((r) => (r.status === "fulfilled" ? r.value : []));
     const failed = [
       results[0].status === "rejected" && "projects",

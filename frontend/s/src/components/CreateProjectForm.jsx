@@ -1,8 +1,10 @@
+"use client";
+
 import { useState } from "react";
 import Papa from "papaparse";
 import { Zap } from "lucide-react";
-import { backend } from "../api";
-import { Button, ErrorNote, Field, Input, Select } from "./ui";
+import { backend } from "@/api";
+import { Button, ErrorNote, Field, Input, Select } from "@/components/ui";
 
 const EMPTY_FILE = { file: null, headers: [], schema: {} };
 

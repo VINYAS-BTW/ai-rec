@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { API_AUTH, API_BACKEND, API_WEBHOOK } from "../api";
+import { API_AUTH, API_BACKEND, API_WEBHOOK } from "@/api";
 
 const REFRESH_MS = 30_000;
 const kafkaOk = (s) => Boolean(s.enabled && !s.circuit_breaker_open && !s.last_error);
@@ -25,9 +25,7 @@ async function probe({ url, probe: path, isOk }) {
 
 /** Polls every service; returns [{ key, label, url, status, latency }]. */
 export default function useServiceHealth() {
-  const [services, setServices] = useState(() =>
-    SERVICES.map((s) => ({ ...s, status: "checking", latency: null })),
-  );
+  const [services, setServices] = useState(() => SERVICES.map((s) => ({ ...s, status: "checking", latency: null })));
 
   useEffect(() => {
     let active = true;

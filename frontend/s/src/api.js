@@ -1,8 +1,7 @@
-// Service URLs. The VITE_* values are baked in at build time.
-export const API_BACKEND =
-  import.meta.env.VITE_ML_API_URL || import.meta.env.VITE_API_BACKEND || "http://localhost:8000";
-export const API_WEBHOOK = import.meta.env.VITE_WEBHOOK_API_URL || "http://localhost:3001";
-export const API_AUTH = import.meta.env.VITE_AUTH_API_URL || "http://localhost:8080";
+// Service URLs. NEXT_PUBLIC_* values are baked in at build time.
+export const API_BACKEND = process.env.NEXT_PUBLIC_ML_API_URL || "http://localhost:8000";
+export const API_WEBHOOK = process.env.NEXT_PUBLIC_WEBHOOK_API_URL || "http://localhost:3001";
+export const API_AUTH = process.env.NEXT_PUBLIC_AUTH_API_URL || "http://localhost:8080";
 
 /** Fired on window when the ML backend rejects the stored token; AuthContext signs the user out. */
 export const SESSION_EXPIRED_EVENT = "airec:session-expired";

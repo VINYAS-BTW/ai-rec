@@ -1,3 +1,5 @@
+"use client";
+
 import { useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown } from "lucide-react";
 
@@ -42,9 +44,7 @@ export default function SearchableSelect({ value, onChange, options, placeholder
         className="w-full px-4 py-3 border border-slate-200 rounded-2xl shadow-sm bg-white text-left hover:border-slate-300 focus:outline-none focus:ring-2 focus:ring-cyan-400 flex items-center justify-between"
       >
         <span className={`truncate ${value ? "" : "text-slate-500"}`}>{value || placeholder}</span>
-        <ChevronDown
-          className={`w-5 h-5 text-slate-400 shrink-0 transition-transform ${open ? "rotate-180" : ""}`}
-        />
+        <ChevronDown className={`w-5 h-5 text-slate-400 shrink-0 transition-transform ${open ? "rotate-180" : ""}`} />
       </button>
       {open && (
         <div className="absolute z-20 mt-1 w-full bg-white border border-slate-200 rounded-xl shadow-lg overflow-hidden">

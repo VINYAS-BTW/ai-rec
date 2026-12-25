@@ -1,0 +1,17 @@
+@import "tailwindcss";
+
+@theme inline {
+  --font-main: var(--font-bricolage), sans-serif;
+  --font-sec: var(--font-space), sans-serif;
+  --font-third: var(--font-redhat), sans-serif;
+}
+
+body {
+  background: var(--color-cyan-950);
+  font-family: var(--font-third);
+}
+
+:focus-visible {
+  outline: 2px solid var(--color-rose-500);
+  outline-offset: 2px;
+}

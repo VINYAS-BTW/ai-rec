@@ -152,9 +152,9 @@ services:
     build:
       context: ./frontend/s
       args:
-        VITE_AUTH_API_URL: ${VITE_AUTH_API_URL:-http://localhost:8080}
-        VITE_ML_API_URL: ${VITE_ML_API_URL:-http://localhost:8000}
-        VITE_WEBHOOK_API_URL: ${VITE_WEBHOOK_API_URL:-http://localhost:3001}
+        NEXT_PUBLIC_AUTH_API_URL: ${NEXT_PUBLIC_AUTH_API_URL:-http://localhost:8080}
+        NEXT_PUBLIC_ML_API_URL: ${NEXT_PUBLIC_ML_API_URL:-http://localhost:8000}
+        NEXT_PUBLIC_WEBHOOK_API_URL: ${NEXT_PUBLIC_WEBHOOK_API_URL:-http://localhost:3001}
     ports:
       - "5173:80"
     depends_on:

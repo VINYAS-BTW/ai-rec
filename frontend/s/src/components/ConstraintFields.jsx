@@ -1,5 +1,7 @@
-import SearchableSelect from "./SearchableSelect";
-import { Input } from "./ui";
+"use client";
+
+import SearchableSelect from "@/components/SearchableSelect";
+import { Input } from "@/components/ui";
 
 /** Starting value for a constraint: middle of a numeric range, or the first category. */
 function defaultValue({ column_type, numeric_range, values }) {
